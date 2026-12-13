@@ -70,6 +70,7 @@ const SESSION_SHARDS: usize = 64;
 const PEER_SHARDS: usize = 16;
 const PEER_TTL_MS: u64 = 40_000;
 const PENDING_SESSION_TTL_MS: u64 = 95_000;
+const CONTROLLER_HOST_JOIN_TIMEOUT_MS: u64 = 7_500;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(12);
 const IP_AUTH_FAIL_WINDOW: Duration = Duration::from_secs(60);
 const IP_AUTH_FAIL_LIMIT: u32 = 12;
@@ -166,6 +167,10 @@ pub struct RelayConfig {
 
 pub(crate) enum RelayEndpoint {
     Ws(Box<WebSocket>),
+    PreReadWs {
+        early: VecDeque<Message>,
+        ws: Box<WebSocket>,
+    },
     Http(Arc<http_relay::HttpRelayTunnelHub>),
 }
 
@@ -173,8 +178,20 @@ type PendingPeerBundle = (RelayEndpoint, String, u64);
 
 struct PendingSession {
     host_slot: Option<(oneshot::Sender<PendingPeerBundle>, String, u64)>,
-    controller_ws: Option<PendingPeerBundle>,
+    controller_slot: Option<oneshot::Sender<PendingPeerBundle>>,
     created_at_ms: u64,
+}
+
+impl PendingSession {
+    fn is_live(&self) -> bool {
+        self.host_slot
+            .as_ref()
+            .is_some_and(|(tx, _, _)| !tx.is_closed())
+            || self
+                .controller_slot
+                .as_ref()
+                .is_some_and(|tx| !tx.is_closed())
+    }
 }
 
 /// Lock-free cross-lane (`WS` + `__media_*` + `__raw_*` + `KRP-UDP`) session byte meter.
@@ -915,7 +932,10 @@ fn spawn_maintenance_sweeper(state: Arc<RelayState>) {
                 let mut g = shard.lock().await;
                 if !g.is_empty() {
                     g.retain(|_, q| {
-                        q.retain(|s| now.saturating_sub(s.created_at_ms) < PENDING_SESSION_TTL_MS);
+                        q.retain(|s| {
+                            s.is_live()
+                                && now.saturating_sub(s.created_at_ms) < PENDING_SESSION_TTL_MS
+                        });
                         !q.is_empty()
                     });
                 }
@@ -1367,6 +1387,82 @@ pub fn generate_access_key() -> String {
     let mut bytes = [0u8; 16];
     rand::rng().fill_bytes(&mut bytes);
     format!("kuku_{}", hex_encode(&bytes))
+}
+
+/// Encodes arbitrary bytes using RFC 4648 §5 URL-safe Base64 (`-` and `_`) without `=` padding.
+pub fn base64url_encode_nopad(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    if bytes.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity((bytes.len() * 4).div_ceil(3));
+    let (chunks, rem) = bytes.as_chunks::<3>();
+    for &[b0, b1, b2] in chunks {
+        out.push(ALPHABET[(b0 >> 2) as usize] as char);
+        out.push(ALPHABET[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        out.push(ALPHABET[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        out.push(ALPHABET[(b2 & 0x3f) as usize] as char);
+    }
+    match *rem {
+        [b0] => {
+            out.push(ALPHABET[(b0 >> 2) as usize] as char);
+            out.push(ALPHABET[((b0 & 0x03) << 4) as usize] as char);
+        }
+        [b0, b1] => {
+            out.push(ALPHABET[(b0 >> 2) as usize] as char);
+            out.push(ALPHABET[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+            out.push(ALPHABET[((b1 & 0x0f) << 2) as usize] as char);
+        }
+        _ => {}
+    }
+    out
+}
+
+#[derive(Serialize)]
+struct QuickImportPayload<'a> {
+    v: u8,
+    nodes: [QuickImportNode<'a>; 1],
+}
+
+#[derive(Serialize)]
+struct QuickImportNode<'a> {
+    name: &'a str,
+    ws_url: &'a str,
+    access_token: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    server_pubkey_hex: Option<&'a str>,
+    connection_mode: &'static str,
+}
+
+/// Builds a copy-pasteable `kuku-relay://v1/<base64url_nopad(utf8_json)>` quick-import URI
+/// for one-click self-hosted relay setup in `KuKu Remote`.
+pub fn build_relay_quick_import_code(
+    name: Option<&str>,
+    ws_url: &str,
+    access_key: &str,
+    server_pubkey_hex: Option<&str>,
+) -> String {
+    let clean_ws_url = ws_url.trim();
+    let clean_access_key = access_key.trim();
+    let resolved_name = name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(clean_ws_url);
+    let clean_pubkey = server_pubkey_hex.map(str::trim).filter(|s| !s.is_empty());
+    let payload = QuickImportPayload {
+        v: 1,
+        nodes: [QuickImportNode {
+            name: resolved_name,
+            ws_url: clean_ws_url,
+            access_token: clean_access_key,
+            server_pubkey_hex: clean_pubkey,
+            connection_mode: "auto",
+        }],
+    };
+    let json =
+        serde_json::to_string(&payload).expect("QuickImportPayload JSON serialization cannot fail");
+    format!("kuku-relay://v1/{}", base64url_encode_nopad(json.as_bytes()))
 }
 
 /// Picks an available random TCP port in `10000..=50000` (falling back to OS ephemeral if needed).
@@ -3034,6 +3130,22 @@ async fn merge_punched_host_addrs(state: &RelayState, device_id: &str, fresh_add
     entry.last_seen_ms = now_epoch_ms();
 }
 
+async fn has_live_pending_host_slot(state: &RelayState, room_id: &str) -> bool {
+    let clean = room_id.trim();
+    if clean.is_empty() {
+        return false;
+    }
+    let sidx = hash_shard(clean, SESSION_SHARDS);
+    let guard = state.session_shards[sidx].lock().await;
+    guard.get(clean).is_some_and(|q| {
+        q.iter().any(|s| {
+            s.host_slot
+                .as_ref()
+                .is_some_and(|(tx, _, _)| !tx.is_closed())
+        })
+    })
+}
+
 async fn find_online_peer_by_target(state: &RelayState, raw_target: &str) -> Option<PeerSummary> {
     let trimmed = raw_target.trim();
     if trimmed.is_empty() || trimmed.len() > 128 {
@@ -3146,6 +3258,15 @@ async fn api_self_hosted_punch(
     }
 
     let Some(mut peer) = find_online_peer_by_target(&state, target_trim).await else {
+        let norm = normalize_peer_code(target_trim);
+        let has_standby_host = has_live_pending_host_slot(&state, target_trim).await
+            || (!norm.is_empty()
+                && norm != target_trim
+                && has_live_pending_host_slot(&state, &norm).await);
+        let ext = serde_json::from_value::<RelayExtBag>(serde_json::json!({
+            "standby_room_waiting": has_standby_host
+        }))
+        .unwrap_or_default();
         return (
             [(header::CACHE_CONTROL, "no-store")],
             Json(SelfHostedPunchResponse {
@@ -3154,7 +3275,7 @@ async fn api_self_hosted_punch(
                 observed_ip,
                 peer: None,
                 host_addrs: Vec::new(),
-                ext: RelayExtBag::default(),
+                ext,
             }),
         )
             .into_response();
@@ -3985,6 +4106,126 @@ async fn http_stream_tunnel(
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
+fn host_join_timeout_close_frame() -> axum::extract::ws::CloseFrame {
+    axum::extract::ws::CloseFrame {
+        code: 4408,
+        reason: "relay_host_join_timeout".into(),
+    }
+}
+
+async fn wait_controller_for_host_join(
+    socket: RelayEndpoint,
+    mut rx: oneshot::Receiver<PendingPeerBundle>,
+) -> Option<(PendingPeerBundle, RelayEndpoint)> {
+    let deadline =
+        tokio::time::Instant::now() + Duration::from_millis(CONTROLLER_HOST_JOIN_TIMEOUT_MS);
+    match socket {
+        RelayEndpoint::Ws(mut ws) => {
+            let mut early = VecDeque::new();
+            let mut early_bytes = 0usize;
+            loop {
+                tokio::select! {
+                    biased;
+                    res = &mut rx => {
+                        return match res {
+                            Ok(host_bundle) => Some((
+                                host_bundle,
+                                RelayEndpoint::PreReadWs { early, ws },
+                            )),
+                            Err(_) => None,
+                        };
+                    }
+                    _ = tokio::time::sleep_until(deadline) => {
+                        drop(rx);
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            ws.send(Message::Close(Some(host_join_timeout_close_frame()))),
+                        )
+                        .await;
+                        return None;
+                    }
+                    maybe_msg = ws.recv() => {
+                        match maybe_msg {
+                            Some(Ok(Message::Binary(b))) => {
+                                early_bytes = early_bytes.saturating_add(b.len());
+                                if early.len() >= 16 || early_bytes > 64 * 1024 {
+                                    return None;
+                                }
+                                early.push_back(Message::Binary(b));
+                            }
+                            Some(Ok(Message::Text(t))) => {
+                                early_bytes = early_bytes.saturating_add(t.len());
+                                if early.len() >= 16 || early_bytes > 64 * 1024 {
+                                    return None;
+                                }
+                                early.push_back(Message::Text(t));
+                            }
+                            Some(Ok(Message::Ping(p))) => {
+                                if tokio::time::timeout(
+                                    Duration::from_secs(2),
+                                    ws.send(Message::Pong(p)),
+                                )
+                                .await
+                                .is_err()
+                                {
+                                    return None;
+                                }
+                            }
+                            Some(Ok(Message::Pong(_))) => {}
+                            Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
+                                return None;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        RelayEndpoint::PreReadWs { early, mut ws } => {
+            tokio::select! {
+                biased;
+                res = &mut rx => match res {
+                    Ok(host_bundle) => Some((host_bundle, RelayEndpoint::PreReadWs { early, ws })),
+                    Err(_) => None,
+                },
+                _ = tokio::time::sleep_until(deadline) => {
+                    drop(rx);
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        ws.send(Message::Close(Some(host_join_timeout_close_frame()))),
+                    )
+                    .await;
+                    None
+                }
+            }
+        }
+        RelayEndpoint::Http(hub) => {
+            let mut check_iv = tokio::time::interval(Duration::from_millis(200));
+            check_iv.tick().await;
+            loop {
+                tokio::select! {
+                    biased;
+                    res = &mut rx => {
+                        return match res {
+                            Ok(host_bundle) => Some((host_bundle, RelayEndpoint::Http(hub))),
+                            Err(_) => None,
+                        };
+                    }
+                    _ = tokio::time::sleep_until(deadline) => {
+                        drop(rx);
+                        hub.mark_peer_closed();
+                        return None;
+                    }
+                    _ = check_iv.tick() => {
+                        if hub.is_closed() {
+                            return None;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub(crate) async fn handle_relay_pair(
     socket: RelayEndpoint,
     state: Arc<RelayState>,
@@ -4019,72 +4260,98 @@ pub(crate) async fn handle_relay_pair(
                     guard.remove(&session_id);
                 }
             }
-            if let Some(ctrl_bundle) = sock_opt {
-                let q = guard.entry(session_id.clone()).or_default();
-                if q.len() < 32 {
-                    q.push_back(PendingSession {
-                        host_slot: None,
-                        controller_ws: Some(ctrl_bundle),
-                        created_at_ms: now,
-                    });
-                }
-            }
-            None
-        } else {
-            let mut popped_ctrl = None;
-            if let Some(queue) = guard.get_mut(&session_id) {
-                if let Some(mut entry) = queue
-                    .front()
-                    .is_some_and(|e| e.controller_ws.is_some())
-                    .then(|| queue.pop_front())
-                    .flatten()
-                {
-                    popped_ctrl = entry.controller_ws.take();
-                }
-                if queue.is_empty() {
-                    guard.remove(&session_id);
-                }
-            }
-            if let Some((ctrl_ws, ctrl_tok, ctrl_grant)) = popped_ctrl {
-                Some((
-                    socket,
-                    ctrl_ws,
-                    peer_token,
-                    ctrl_tok,
-                    max_bytes_grant.max(ctrl_grant),
-                ))
-            } else {
+            if let Some((ctrl_sock, ctrl_tok, ctrl_grant)) = sock_opt {
                 let (tx, rx) = oneshot::channel();
                 let q = guard.entry(session_id.clone()).or_default();
                 if q.len() >= 32 {
                     return;
                 }
                 q.push_back(PendingSession {
-                    host_slot: Some((tx, peer_token.clone(), max_bytes_grant)),
-                    controller_ws: None,
+                    host_slot: None,
+                    controller_slot: Some(tx),
                     created_at_ms: now,
                 });
                 drop(guard);
-                let res = match tokio::time::timeout(Duration::from_secs(90), rx).await {
-                    Ok(Ok((ctrl_ws, ctrl_tok, ctrl_grant))) => Some((
-                        socket,
-                        ctrl_ws,
-                        peer_token,
-                        ctrl_tok,
-                        max_bytes_grant.max(ctrl_grant),
-                    )),
-                    _ => None,
-                };
+                let res = wait_controller_for_host_join(ctrl_sock, rx).await.map(
+                    |((host_ws, host_tok, host_grant), ready_ctrl_ws)| {
+                        (
+                            host_ws,
+                            ready_ctrl_ws,
+                            host_tok,
+                            ctrl_tok,
+                            host_grant.max(ctrl_grant),
+                        )
+                    },
+                );
                 if res.is_none() {
                     let mut g = state.session_shards[sidx].lock().await;
                     if let Some(q) = g.get_mut(&session_id) {
-                        q.retain(|s| s.host_slot.as_ref().is_some_and(|(tx, _, _)| !tx.is_closed()));
+                        q.retain(PendingSession::is_live);
                         if q.is_empty() {
                             g.remove(&session_id);
                         }
                     }
                 }
                 res
+            } else {
+                None
+            }
+        } else {
+            let mut host_opt = Some((socket, peer_token, max_bytes_grant));
+            if let Some(queue) = guard.get_mut(&session_id) {
+                while queue.front().is_some_and(|e| e.controller_slot.is_some()) {
+                    let Some(mut entry) = queue.pop_front() else {
+                        break;
+                    };
+                    if let Some(ctrl_tx) = entry.controller_slot.take()
+                        && let Some(host_bundle) = host_opt.take()
+                    {
+                        match ctrl_tx.send(host_bundle) {
+                            Ok(()) => break,
+                            Err(returned) => {
+                                host_opt = Some(returned);
+                            }
+                        }
+                    }
+                }
+                if queue.is_empty() {
+                    guard.remove(&session_id);
+                }
+            }
+            if let Some((host_sock, host_tok, host_grant)) = host_opt {
+                let (tx, rx) = oneshot::channel();
+                let q = guard.entry(session_id.clone()).or_default();
+                if q.len() >= 32 {
+                    return;
+                }
+                q.push_back(PendingSession {
+                    host_slot: Some((tx, host_tok.clone(), host_grant)),
+                    controller_slot: None,
+                    created_at_ms: now,
+                });
+                drop(guard);
+                let res = match tokio::time::timeout(Duration::from_secs(90), rx).await {
+                    Ok(Ok((ctrl_ws, ctrl_tok, ctrl_grant))) => Some((
+                        host_sock,
+                        ctrl_ws,
+                        host_tok,
+                        ctrl_tok,
+                        host_grant.max(ctrl_grant),
+                    )),
+                    _ => None,
+                };
+                if res.is_none() {
+                    let mut g = state.session_shards[sidx].lock().await;
+                    if let Some(q) = g.get_mut(&session_id) {
+                        q.retain(PendingSession::is_live);
+                        if q.is_empty() {
+                            g.remove(&session_id);
+                        }
+                    }
+                }
+                res
+            } else {
+                None
             }
         }
     };
@@ -4157,28 +4424,41 @@ fn map_zero_copy_msg(
 }
 
 enum RelayPeerRx {
-    Ws(Box<SplitStream<WebSocket>>),
+    Ws {
+        early: VecDeque<Message>,
+        rx: Box<SplitStream<WebSocket>>,
+    },
     Http(Arc<http_relay::HttpRelayTunnelHub>),
 }
 
 impl RelayPeerRx {
     async fn next_msg(&mut self) -> Option<Message> {
         match self {
-            Self::Ws(rx) => match rx.next().await {
-                Some(Ok(m)) => Some(m),
-                _ => None,
-            },
+            Self::Ws { early, rx } => {
+                if let Some(m) = early.pop_front() {
+                    return Some(m);
+                }
+                match rx.next().await {
+                    Some(Ok(m)) => Some(m),
+                    _ => None,
+                }
+            }
             Self::Http(hub) => hub.recv_from_client().await,
         }
     }
 
     fn try_next_ready(&mut self) -> ControlFlow<(), Option<Message>> {
         match self {
-            Self::Ws(rx) => match rx.next().now_or_never() {
-                None => ControlFlow::Continue(None),
-                Some(Some(Ok(m))) => ControlFlow::Continue(Some(m)),
-                Some(_) => ControlFlow::Break(()),
-            },
+            Self::Ws { early, rx } => {
+                if let Some(m) = early.pop_front() {
+                    return ControlFlow::Continue(Some(m));
+                }
+                match rx.next().now_or_never() {
+                    None => ControlFlow::Continue(None),
+                    Some(Some(Ok(m))) => ControlFlow::Continue(Some(m)),
+                    Some(_) => ControlFlow::Break(()),
+                }
+            }
             Self::Http(hub) => ControlFlow::Continue(hub.try_recv_from_client()),
         }
     }
@@ -4253,7 +4533,23 @@ impl RelayEndpoint {
         match self {
             Self::Ws(ws) => {
                 let (tx, rx) = (*ws).split();
-                (RelayPeerTx::Ws(Box::new(tx)), RelayPeerRx::Ws(Box::new(rx)))
+                (
+                    RelayPeerTx::Ws(Box::new(tx)),
+                    RelayPeerRx::Ws {
+                        early: VecDeque::new(),
+                        rx: Box::new(rx),
+                    },
+                )
+            }
+            Self::PreReadWs { early, ws } => {
+                let (tx, rx) = (*ws).split();
+                (
+                    RelayPeerTx::Ws(Box::new(tx)),
+                    RelayPeerRx::Ws {
+                        early,
+                        rx: Box::new(rx),
+                    },
+                )
             }
             Self::Http(hub) => (RelayPeerTx::Http(Arc::clone(&hub)), RelayPeerRx::Http(hub)),
         }
@@ -4402,11 +4698,11 @@ async fn bridge_two_peers(
 
     let http_ctrl_hub = match &ctrl_ep {
         RelayEndpoint::Http(h) => Some(Arc::clone(h)),
-        RelayEndpoint::Ws(_) => None,
+        RelayEndpoint::Ws(_) | RelayEndpoint::PreReadWs { .. } => None,
     };
     let http_host_hub = match &host_ep {
         RelayEndpoint::Http(h) => Some(Arc::clone(h)),
-        RelayEndpoint::Ws(_) => None,
+        RelayEndpoint::Ws(_) | RelayEndpoint::PreReadWs { .. } => None,
     };
 
     let (host_tx, host_rx) = host_ep.split();
@@ -7157,5 +7453,158 @@ fl3aukUsDUlz4BDDoj2g6JyJDxOk7K+tjPVEVJYbYlXH5M//eRWpibdk\n\
 
         srv.abort();
         let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    fn decode_base64url_nopad_for_test(input: &str) -> Vec<u8> {
+        fn val(b: u8) -> u8 {
+            match b {
+                b'A'..=b'Z' => b - b'A',
+                b'a'..=b'z' => b - b'a' + 26,
+                b'0'..=b'9' => b - b'0' + 52,
+                b'-' => 62,
+                b'_' => 63,
+                other => panic!("unexpected Base64URL byte: {other}"),
+            }
+        }
+        assert!(
+            !input.contains('=') && !input.contains('+') && !input.contains('/'),
+            "Base64URL no-pad output must never contain '=', '+', or '/': {input}"
+        );
+        let bytes = input.as_bytes();
+        assert_ne!(bytes.len() % 4, 1, "invalid Base64URL length");
+        let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
+        let (chunks, rem) = bytes.as_chunks::<4>();
+        for &[c0, c1, c2, c3] in chunks {
+            let (v0, v1, v2, v3) = (val(c0), val(c1), val(c2), val(c3));
+            out.push((v0 << 2) | (v1 >> 4));
+            out.push((v1 << 4) | (v2 >> 2));
+            out.push((v2 << 6) | v3);
+        }
+        match *rem {
+            [c0, c1] => {
+                let (v0, v1) = (val(c0), val(c1));
+                out.push((v0 << 2) | (v1 >> 4));
+            }
+            [c0, c1, c2] => {
+                let (v0, v1, v2) = (val(c0), val(c1), val(c2));
+                out.push((v0 << 2) | (v1 >> 4));
+                out.push((v1 << 4) | (v2 >> 2));
+            }
+            [] => {}
+            _ => unreachable!(),
+        }
+        out
+    }
+
+    #[test]
+    fn base64url_nopad_rfc4648_vectors_and_alphabet_work() {
+        assert_eq!(base64url_encode_nopad(b""), "");
+        assert_eq!(base64url_encode_nopad(b"f"), "Zg");
+        assert_eq!(base64url_encode_nopad(b"fo"), "Zm8");
+        assert_eq!(base64url_encode_nopad(b"foo"), "Zm9v");
+        assert_eq!(base64url_encode_nopad(b"foob"), "Zm9vYg");
+        assert_eq!(base64url_encode_nopad(b"fooba"), "Zm9vYmE");
+        assert_eq!(base64url_encode_nopad(b"foobar"), "Zm9vYmFy");
+        // Verify URL-safe '-' (62) and '_' (63) instead of '+' and '/'
+        assert_eq!(base64url_encode_nopad(&[0xfb, 0xff, 0xbf]), "-_-_");
+
+        for len in 0..=65usize {
+            let sample: Vec<u8> = (0..len).map(|i| (i.wrapping_mul(197) ^ 0xa5) as u8).collect();
+            let enc = base64url_encode_nopad(&sample);
+            assert!(
+                enc.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            );
+            assert_eq!(decode_base64url_nopad_for_test(&enc), sample);
+        }
+    }
+
+    #[test]
+    fn relay_quick_import_code_roundtrip_tls_pubkey_and_special_chars_work() {
+        // 1. Default ws:// node without explicit name or pubkey
+        let code_ws = build_relay_quick_import_code(
+            None,
+            "ws://203.0.113.42:17690",
+            "kuku_0123456789abcdef0123456789abcdef",
+            None,
+        );
+        let b64_ws = code_ws
+            .strip_prefix("kuku-relay://v1/")
+            .expect("must use kuku-relay://v1/ prefix");
+        let json_ws = String::from_utf8(decode_base64url_nopad_for_test(b64_ws)).unwrap();
+        assert_eq!(
+            json_ws,
+            r#"{"v":1,"nodes":[{"name":"ws://203.0.113.42:17690","ws_url":"ws://203.0.113.42:17690","access_token":"kuku_0123456789abcdef0123456789abcdef","connection_mode":"auto"}]}"#
+        );
+        let parsed_ws: serde_json::Value = serde_json::from_str(&json_ws).unwrap();
+        assert_eq!(parsed_ws["v"], 1);
+        assert_eq!(parsed_ws["nodes"][0]["name"], "ws://203.0.113.42:17690");
+        assert_eq!(parsed_ws["nodes"][0]["ws_url"], "ws://203.0.113.42:17690");
+        assert_eq!(
+            parsed_ws["nodes"][0]["access_token"],
+            "kuku_0123456789abcdef0123456789abcdef"
+        );
+        assert!(parsed_ws["nodes"][0].get("server_pubkey_hex").is_none());
+        assert_eq!(parsed_ws["nodes"][0]["connection_mode"], "auto");
+
+        // Blank name & blank pubkey normalize to ws_url fallback and omitted pubkey
+        assert_eq!(
+            build_relay_quick_import_code(
+                Some("   "),
+                " ws://203.0.113.42:17690 ",
+                " kuku_0123456789abcdef0123456789abcdef ",
+                Some("  "),
+            ),
+            code_ws
+        );
+
+        // 2. TLS wss:// node with 64-hex Ed25519 public key fingerprint & custom label
+        let pubkey = "ab".repeat(32);
+        let code_wss = build_relay_quick_import_code(
+            Some("Tokyo CN2 TLS"),
+            "wss://relay-tyo.example.com:8443",
+            "kuku_tls_secret_key_987654321",
+            Some(&pubkey),
+        );
+        let b64_wss = code_wss.strip_prefix("kuku-relay://v1/").unwrap();
+        let parsed_wss: serde_json::Value =
+            serde_json::from_slice(&decode_base64url_nopad_for_test(b64_wss)).unwrap();
+        assert_eq!(parsed_wss["v"], 1);
+        assert_eq!(parsed_wss["nodes"][0]["name"], "Tokyo CN2 TLS");
+        assert_eq!(
+            parsed_wss["nodes"][0]["ws_url"],
+            "wss://relay-tyo.example.com:8443"
+        );
+        assert_eq!(
+            parsed_wss["nodes"][0]["access_token"],
+            "kuku_tls_secret_key_987654321"
+        );
+        assert_eq!(
+            parsed_wss["nodes"][0]["server_pubkey_hex"].as_str(),
+            Some(pubkey.as_str())
+        );
+        assert_eq!(parsed_wss["nodes"][0]["connection_mode"], "auto");
+
+        // 3. Special-character & UTF-8 escaping (quotes, backslashes, URL reserved chars, CJK)
+        let tricky_name = r#"香港BGP "主节点" \ #1 / +="#;
+        let tricky_key = r#"key"with\quotes/and+base64=chars_@#$"#;
+        let code_special = build_relay_quick_import_code(
+            Some(tricky_name),
+            "wss://[::1]:17690",
+            tricky_key,
+            None,
+        );
+        let b64_special = code_special.strip_prefix("kuku-relay://v1/").unwrap();
+        assert!(
+            b64_special
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        );
+        let parsed_special: serde_json::Value =
+            serde_json::from_slice(&decode_base64url_nopad_for_test(b64_special)).unwrap();
+        assert_eq!(parsed_special["nodes"][0]["name"], tricky_name);
+        assert_eq!(parsed_special["nodes"][0]["ws_url"], "wss://[::1]:17690");
+        assert_eq!(parsed_special["nodes"][0]["access_token"], tricky_key);
+        assert_eq!(parsed_special["nodes"][0]["connection_mode"], "auto");
     }
 }

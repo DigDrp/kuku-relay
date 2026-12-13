@@ -5,11 +5,12 @@ use std::path::{Path, PathBuf};
 
 use kuku_relay::{
     ContributedRelayConfig, PROTOCOL_VERSION, RelayConfig, RelayState, StartupUpdateAction,
-    bind_random_high_port_sync, bind_tuned_addr_str_sync, bind_tuned_udp_socket, build_router,
-    detect_primary_local_ip, enroll_contributed_node, evaluate_startup_pending_update,
-    generate_access_key, generate_ed25519_keypair, load_contributed_credentials,
-    relay_build_version, save_contributed_credentials, serve_dual_mode_listener,
-    spawn_contributed_cloud_workers, spawn_udp_relay, validate_access_key,
+    bind_random_high_port_sync, bind_tuned_addr_str_sync, bind_tuned_udp_socket,
+    build_relay_quick_import_code, build_router, detect_primary_local_ip, enroll_contributed_node,
+    evaluate_startup_pending_update, generate_access_key, generate_ed25519_keypair,
+    load_contributed_credentials, relay_build_version, save_contributed_credentials,
+    serve_dual_mode_listener, spawn_contributed_cloud_workers, spawn_udp_relay,
+    validate_access_key,
 };
 
 fn cli_flag<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
@@ -269,8 +270,9 @@ fn print_startup_banner(
     };
     let ws_scheme = if tls_enabled { "wss" } else { "ws" };
     let http_scheme = if tls_enabled { "https" } else { "http" };
-    let endpoint = format!("{ws_scheme}://{display_ip}:{external_port}");
+    let ws_url = format!("{ws_scheme}://{display_ip}:{external_port}");
     let https_endpoint = format!("{http_scheme}://{display_ip}:{external_port}");
+    let import_code = build_relay_quick_import_code(None, &ws_url, access_key, pubkey_hex);
     let sessions_label = if max_sessions == 0 {
         "Unlimited".to_owned()
     } else {
@@ -298,13 +300,16 @@ fn print_startup_banner(
     println!("  Client Configuration");
     println!("------------------------------------------------------------------------");
     println!();
-    println!("  WS/WSS URL      : {endpoint}");
+    println!("  WS/WSS URL      : {ws_url}");
     println!("  HTTP/HTTPS URL  : {https_endpoint}  (Web Remote HTTPS Tunnel Mode)");
     println!("  Host:Port       : {display_ip}:{external_port}");
     println!("  Access Key      : {access_key}");
     if let Some(pk) = pubkey_hex {
         println!("  Public Key      : {pk}");
     }
+    println!();
+    println!("  Import Code     : {import_code}");
+    println!("                    (Copy & paste directly into KuKu Remote -> Import Relay Code)");
     println!();
     println!("  Health Check    : {https_endpoint}/healthz");
     println!();

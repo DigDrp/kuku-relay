@@ -153,6 +153,24 @@ generate_key() {
   fi
 }
 
+build_import_code() {
+  local ws_url="$1" access_key="$2" pubkey="${3:-}"
+  local esc_url="${ws_url//\\/\\\\}"
+  esc_url="${esc_url//\"/\\\"}"
+  local esc_key="${access_key//\\/\\\\}"
+  esc_key="${esc_key//\"/\\\"}"
+  local payload b64
+  if [[ -n "$pubkey" ]]; then
+    local esc_pk="${pubkey//\\/\\\\}"
+    esc_pk="${esc_pk//\"/\\\"}"
+    payload="$(printf '{"v":1,"nodes":[{"name":"%s","ws_url":"%s","access_token":"%s","server_pubkey_hex":"%s","connection_mode":"auto"}]}' "$esc_url" "$esc_url" "$esc_key" "$esc_pk")"
+  else
+    payload="$(printf '{"v":1,"nodes":[{"name":"%s","ws_url":"%s","access_token":"%s","connection_mode":"auto"}]}' "$esc_url" "$esc_url" "$esc_key")"
+  fi
+  b64="$(printf '%s' "$payload" | base64 | tr '+/' '-_' | tr -d '=\r\n ')"
+  printf 'kuku-relay://v1/%s' "$b64"
+}
+
 if [[ "$USE_PULL" -eq 1 ]] || [[ ! -f "${REPO_ROOT}/Dockerfile" ]]; then
   IMAGE_NAME="$GHCR_IMAGE"
   echo "Pulling ${IMAGE_NAME}..."
@@ -264,5 +282,18 @@ done
 docker logs "$CONTAINER_NAME"
 echo "  Container       : ${CONTAINER_NAME}"
 echo "  Mode            : ${TARGET_MODE}"
+if [[ "$TARGET_MODE" == "self-hosted" ]]; then
+  WS_SCHEME="ws"
+  if [[ -n "${RELAY_TLS_CERT:-}${RELAY_TLS_CERT_PEM:-}" && -n "${RELAY_TLS_KEY:-}${RELAY_TLS_KEY_PEM:-}" ]]; then
+    WS_SCHEME="wss"
+  fi
+  WS_URL="${WS_SCHEME}://${PUBLIC_IP}:${PUBLIC_PORT}"
+  PUBKEY_OPT="${KUKU_RELAY_PUBKEY:-${SELF_HOSTED_PUBKEY_HEX:-}}"
+  IMPORT_CODE="$(build_import_code "$WS_URL" "$ACCESS_KEY" "$PUBKEY_OPT")"
+  echo "  WS URL          : ${WS_URL}"
+  echo "  Access Key      : ${ACCESS_KEY}"
+  echo "  Import Code     : ${IMPORT_CODE}"
+  echo "                    (Copy & paste directly into KuKu Remote -> Import Relay Code)"
+fi
 echo "  Manage          : docker logs -f ${CONTAINER_NAME} | docker rm -f ${CONTAINER_NAME}"
 echo

@@ -28,6 +28,7 @@
 - **控制与媒体物理双通道转发**：原生支持控制信令通道（`/v1/relay/{id}`）与视频流独立通道（`/v1/relay/{id}__media`）并发配对，配备 `8 MiB` 套接字缓冲、`TCP_NODELAY`、Linux BBR 调优与 `KRP-UDP` 数据报快速通道。
 - **无任何使用限制（自建模式）& 支持社区贡献节点池接入（`--enroll-token`）**：纯私有自建模式默认不限带宽、不限并发会话数、零云端通信且**默认严格关闭自动更新（`auto_update_enabled = false`）**；社区贡献模式通过 `--enroll-token` 一键接入 `control-remote.kukuvm.com` 共享加速池（单次 HMAC 会话票据 + JTI 防重放），默认开启**零服务端信任的双重 Ed25519 签名自动更新**（同时强制校验云端控制面签名与离线冷密钥 `OFFICIAL_OFFLINE_RELEASE_PUBKEY_HEX` 签名、逐跳 DNS 防 SSRF 绑定、零断流会话排空与 2 次启动失败自动回滚 `.prev`），节点主随时可通过 `--no-auto-update` / `RELAY_AUTO_UPDATE=false` 本地硬锁定关闭或在控制台一键切换。
 - **原生适配 NAT 与反向代理**：支持通过 `--port` 与 `--public-port` 分别指定内网监听端口与公网映射端口，并提供显式 `--trust-proxy` 反代头信任开关。
+- **一键导入码直连（`kuku-relay://v1/...`）**：私有自建节点在创建与启动完成时（含二进制直跑、`install.sh --systemd` 与 `docker-start.sh`）会自动输出单行无前缀的 `kuku-relay://v1/...` **Import Code（导入码）**，可直接复制粘贴至 **KuKu 远程** 一键完成节点配置（客户端设置内亦支持密码加密的 `kuku-relay://enc1/...` 配置导出与导入）。
 
 ---
 
@@ -61,7 +62,7 @@ install -m 0755 kuku-relay-linux-x86_64 /usr/local/bin/kuku-relay
 kuku-relay --port 17690
 ```
 
-启动完成后，将输出的 **`Server URL`**（`ws://<IP或域名>:<端口>`）与 **`Access Key`** 填入 **KuKu 远程** 或 **KuKu 模拟器** 即可连接。
+启动完成后，直接复制输出的单行 **`Import Code`**（`kuku-relay://v1/...`）粘贴至 **KuKu 远程** 即可一键导入节点（亦可手动将 **`WS/WSS URL`** `ws://<IP或域名>:<端口>` 与 **`Access Key`** 填入 **KuKu 远程** 或 **KuKu 模拟器**；客户端设置内同时支持密码加密的 `kuku-relay://enc1/...` 配置导出与导入）。
 
 ---
 

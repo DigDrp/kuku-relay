@@ -28,6 +28,7 @@ All release binaries and container images in [GitHub Releases](https://github.co
 - **Dual-Channel Zero-Copy Transport**: Supports simultaneous separated control (`/v1/relay/{id}`) and media (`/v1/relay/{id}__media`) WebSocket lanes with `8 MiB` socket buffers, `TCP_NODELAY`, Linux BBR tuning, and the `KRP-UDP` datagram fast-path.
 - **Dual Operating Modes (Private Self-Hosted & Community Contributed Pool)**: Run completely air-gapped with a shared `--key` (unlimited bandwidth/sessions, zero cloud telemetry, **`auto_update_enabled = false` strictly OFF by default**), or pass `--enroll-token` from `control-remote.kukuvm.com` to join the community-contributed relay pool with HMAC-SHA256 per-session tickets, JTI anti-replay, and **zero-server-trust dual-Ed25519 signed auto-update** (enabled by default in Contributed Mode using both the Cloud Authority signature and an air-gapped offline cold release key, with session-aware graceful drain, 2-strike automatic rollback, and full owner sovereignty to lock OFF via `--no-auto-update` / `RELAY_AUTO_UPDATE=false` or toggle in Control Center).
 - **NAT & Reverse-Proxy Ready**: Native `--port` and `--public-port` support for NAT VPS environments, plus opt-in `--trust-proxy` for local reverse proxies.
+- **One-Click Quick-Import Code (`kuku-relay://v1/...`)**: Upon node creation or startup (`kuku-relay`, `install.sh --systemd`, and `docker-start.sh`), Private Self-Hosted nodes output a single-line `kuku-relay://v1/...` **Import Code** that can be copied and pasted directly into **KuKu Remote** (alongside password-encrypted `kuku-relay://enc1/...` export/import in client settings).
 
 ---
 
@@ -61,7 +62,7 @@ install -m 0755 kuku-relay-linux-x86_64 /usr/local/bin/kuku-relay
 kuku-relay --port 17690
 ```
 
-Copy the printed **`Server URL`** (`ws://<host>:<port>`) and **`Access Key`** into **KuKu Remote** or **KuKuVM**.
+Copy the printed one-line **`Import Code`** (`kuku-relay://v1/...`) and paste it directly into **KuKu Remote** (`Import Relay Code`) for instant setup, or enter **`WS/WSS URL`** (`ws://<host>:<port>`) and **`Access Key`** manually in **KuKu Remote** / **KuKuVM** (client settings also support encrypted `kuku-relay://enc1/...` multi-node export/import).
 
 ---
 
