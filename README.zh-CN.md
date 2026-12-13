@@ -82,6 +82,24 @@ curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/dock
 curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/docker-start.sh | bash -s -- --port 17690 --self-hosted --pull
 ```
 
+### 使用 Docker Compose（`docker-compose.yml`）
+
+```bash
+# 下载或使用仓库根目录的 docker-compose.yml
+curl -fsSL -O https://raw.githubusercontent.com/kukuvm/kuku-relay/main/docker-compose.yml
+
+# 启动（私有自建模式，请先替换或通过环境变量传入自己的密钥）
+KUKU_RELAY_KEY="kuku_your_secret_key_here" docker compose up -d
+
+# 升级镜像并重建容器 / 彻底卸载容器与数据卷
+docker compose pull && docker compose up -d
+docker compose down -v
+```
+
+> **原生 TLS 与证书自动热重载**：如需直接由 `kuku-relay` 启用 `wss://`（无需额外反代），只需将域名证书放入宿主机目录（支持 `fullchain.pem + privkey.pem`、`cert.pem + key.pem`、`tls.crt + tls.key` 等），并在 `docker-compose.yml` 取消 `- ./certs:/certs:ro` 与 `RELAY_TLS_CERT_DIR: "/certs"` 注释（或执行 `docker-start.sh --tls-cert-dir /etc/letsencrypt/live/<域名>`）。`kuku-relay` 会每 30 秒自动检测证书变更并零中断热更新，无需重启容器！
+>
+> 若在拉取 `ghcr.io/kukuvm/kuku-relay:latest` 时遇到 `unauthorized`（或本地存在过期 GHCR 凭证），请先尝试 `docker logout ghcr.io`，或直接使用上方 `scripts/docker-start.sh`（会自动降级为基于 SHA-256 校验静态二进制构建本地镜像，无需登录即可启动）。
+
 ---
 
 ## 版本升级指南（私有自建手动升级 & 社区贡献双签自动更新）
@@ -105,6 +123,47 @@ RELAY_PORT=17690 KUKU_RELAY_KEY=你的密钥 bash scripts/docker-start.sh --upgr
 
 ---
 
+## 卸载指南
+
+### 1. 一键彻底卸载（systemd / 后台进程 / 二进制 / 配置 / Docker）
+
+```bash
+# 彻底卸载：停止并移除 systemd 服务、后台守护进程、二进制、/etc/kuku-relay、/var/lib/kuku-relay、kuku-relay 用户及同名 Docker 容器/卷
+curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/uninstall.sh | sudo bash
+
+# 仅卸载程序与服务，保留配置文件与访问密钥（便于后续重装直接复用）
+curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/uninstall.sh | sudo bash -s -- --keep-config
+
+# 预览将要清理的项目而不做实际修改（--dry-run）；或追加 --purge 同步删除本地 Docker 镜像
+curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/uninstall.sh | sudo bash -s -- --dry-run
+
+# 也可通过 install.sh --uninstall 触发同等清理
+curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/install.sh | sudo bash -s -- --uninstall
+```
+
+### 2. Docker / Docker Compose 卸载
+
+```bash
+# 一键卸载 Docker 容器与命名数据卷 kuku-relay-state（追加 --keep-data 保留数据卷，追加 --purge-image 清理镜像）
+curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/docker-start.sh | bash -s -- --uninstall
+
+# 或使用 Docker Compose / 原生 Docker 命令卸载
+docker compose down -v
+# 或：docker rm -f kuku-relay && docker volume rm kuku-relay-state
+```
+
+### 3. 手动分步卸载（systemd 部署）
+
+```bash
+sudo systemctl disable --now kuku-relay.service
+sudo rm -f /etc/systemd/system/kuku-relay.service
+sudo systemctl daemon-reload
+sudo rm -rf /opt/kuku-relay /usr/local/bin/kuku-relay /usr/local/bin/kuku-relay.prev /etc/kuku-relay /var/lib/kuku-relay
+sudo userdel kuku-relay 2>/dev/null || true
+```
+
+---
+
 ## 命令行参数与环境变量
 
 | 参数 / 环境变量 | 说明 | 默认值 |
@@ -122,6 +181,9 @@ RELAY_PORT=17690 KUKU_RELAY_KEY=你的密钥 bash scripts/docker-start.sh --upgr
 | `--public-ip` / `RELAY_PUBLIC_IP` | 启动信息中显示的公网 IP 或域名 | 自动探测本机出口 IP |
 | `--pubkey` / `KUKU_RELAY_PUBKEY` | 可选 64 位十六进制 Ed25519 公钥指纹 | 未设置 |
 | `--max-sessions` / `RELAY_MAX_SESSIONS` | 可选最大并发会话上限（`0` 表示无限制） | `0`（无限制） |
+| `--tls-cert-dir` / `RELAY_TLS_CERT_DIR` | 可选 TLS 证书目录（自动识别 `fullchain.pem+privkey.pem` / `cert.pem+key.pem` / `tls.crt+tls.key` 等，每 30 秒零中断热更新） | 未设置 |
+| `--tls-cert` / `RELAY_TLS_CERT` | 可选 TLS 证书 PEM 文件路径（需与 `--tls-key` 成对使用，支持 30 秒热更新） | 未设置 |
+| `--tls-key` / `RELAY_TLS_KEY` | 可选 TLS 私钥 PEM 文件路径（需与 `--tls-cert` 成对使用） | 未设置 |
 | `--trust-proxy` / `RELAY_TRUST_PROXY` | 是否信任本机/内网反代传入的 `X-Forwarded-For` | `false` |
 | `--keygen` | 生成一对 Ed25519 密钥 JSON 并退出 | — |
 | `--version`, `-V` | 打印版本号并退出 | — |

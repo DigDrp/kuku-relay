@@ -135,9 +135,9 @@ jobs:
           RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
               && rm -rf /var/lib/apt/lists/* \
               && useradd --system --home /app --create-home kuku \
-              && mkdir -p /data /opt/kuku-relay/bin \
-              && chown -R kuku:kuku /data /opt/kuku-relay/bin \
-              && chmod 0750 /data /opt/kuku-relay/bin
+              && mkdir -p /data /certs /opt/kuku-relay/bin \
+              && chown -R kuku:kuku /data /certs /opt/kuku-relay/bin \
+              && chmod 0750 /data /certs /opt/kuku-relay/bin
           WORKDIR /app
           COPY --chown=kuku:kuku ${TARGETPLATFORM}/kuku-relay /opt/kuku-relay/bin/kuku-relay
           RUN chmod 0755 /opt/kuku-relay/bin/kuku-relay \
@@ -154,7 +154,10 @@ jobs:
               KUKU_RELAY_PUBKEY= \
               KUKU_ENROLL_TOKEN= \
               KUKU_CLOUD_URL= \
-              RELAY_STATE_FILE=
+              RELAY_STATE_FILE= \
+              RELAY_TLS_CERT_DIR= \
+              RELAY_TLS_CERT= \
+              RELAY_TLS_KEY=
           EXPOSE 17690/tcp 17690/udp
           HEALTHCHECK --interval=15s --timeout=5s --start-period=5s --retries=3 \
               CMD curl -fsS "http://127.0.0.1:${RELAY_PORT:-17690}/healthz" || exit 1
@@ -173,6 +176,8 @@ jobs:
           tags: |
             type=ref,event=tag
             type=raw,value=latest
+          labels: |
+            org.opencontainers.image.source=https://github.com/kukuvm/kuku-relay
       - uses: docker/build-push-action@v6
         with:
           context: docker-ctx
@@ -180,3 +185,9 @@ jobs:
           platforms: linux/amd64,linux/arm64
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+      - name: Verify anonymous GHCR pull visibility
+        run: |
+          code="$(curl -sS -o /dev/null -w "%{http_code}" "https://ghcr.io/token?service=ghcr.io&scope=repository:kukuvm/kuku-relay:pull" || echo "000")"
+          if [ "$code" != "200" ]; then
+            echo "::warning::Anonymous GHCR pull token returned HTTP ${code}. Ensure package visibility is set to Public at https://github.com/orgs/kukuvm/packages/container/kuku-relay/settings"
+          fi

@@ -10,9 +10,9 @@ FROM debian:bookworm-slim AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --home /app --create-home kuku \
-    && mkdir -p /data /opt/kuku-relay/bin \
-    && chown -R kuku:kuku /data /opt/kuku-relay/bin \
-    && chmod 0750 /data /opt/kuku-relay/bin
+    && mkdir -p /data /certs /opt/kuku-relay/bin \
+    && chown -R kuku:kuku /data /certs /opt/kuku-relay/bin \
+    && chmod 0750 /data /certs /opt/kuku-relay/bin
 
 WORKDIR /app
 COPY --from=builder --chown=kuku:kuku /src/target/release/kuku-relay /opt/kuku-relay/bin/kuku-relay
@@ -35,7 +35,10 @@ ENV RELAY_HOST=0.0.0.0 \
     KUKU_RELAY_PUBKEY= \
     KUKU_ENROLL_TOKEN= \
     KUKU_CLOUD_URL= \
-    RELAY_STATE_FILE=
+    RELAY_STATE_FILE= \
+    RELAY_TLS_CERT_DIR= \
+    RELAY_TLS_CERT= \
+    RELAY_TLS_KEY=
 
 EXPOSE 17690/tcp 17690/udp
 HEALTHCHECK --interval=15s --timeout=5s --start-period=5s --retries=3 \

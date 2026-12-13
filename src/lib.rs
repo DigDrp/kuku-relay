@@ -528,6 +528,166 @@ pub(crate) fn sha256_bytes(input: &[u8]) -> [u8; 32] {
     out
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedTlsPaths {
+    pub cert_path: std::path::PathBuf,
+    pub key_path: std::path::PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TlsCertSource {
+    Files {
+        cert_path: std::path::PathBuf,
+        key_path: std::path::PathBuf,
+    },
+    Dir(std::path::PathBuf),
+}
+
+const STANDARD_TLS_PAIR_NAMES: [(&str, &str); 5] = [
+    ("fullchain.pem", "privkey.pem"),
+    ("cert.pem", "key.pem"),
+    ("tls.crt", "tls.key"),
+    ("server.crt", "server.key"),
+    ("fullchain.cer", "private.key"),
+];
+
+/// Discovers a TLS certificate + private key pair inside `dir` (following symlinks like
+/// `/etc/letsencrypt/live/<domain>/fullchain.pem`), supporting standard Let's Encrypt,
+/// Kubernetes TLS Secret, acme.sh, and single `.crt`/`.key` layouts.
+pub fn discover_tls_cert_key_in_dir(dir: &std::path::Path) -> Result<ResolvedTlsPaths, String> {
+    if !dir.is_dir() {
+        return Err(format!(
+            "TLS certificate directory '{}' does not exist or is not a directory",
+            dir.display()
+        ));
+    }
+
+    for (cert_name, key_name) in STANDARD_TLS_PAIR_NAMES {
+        let cert_path = dir.join(cert_name);
+        let key_path = dir.join(key_name);
+        if cert_path.is_file() && key_path.is_file() {
+            return Ok(ResolvedTlsPaths {
+                cert_path,
+                key_path,
+            });
+        }
+    }
+
+    let entries = std::fs::read_dir(dir)
+        .map_err(|e| format!("failed to read TLS directory '{}': {e}", dir.display()))?;
+    let mut files: Vec<std::path::PathBuf> = entries
+        .filter_map(|e| e.ok().map(|ent| ent.path()))
+        .filter(|p| p.is_file())
+        .collect();
+    files.sort();
+
+    let mut cert_candidates = Vec::new();
+    let mut key_candidates = Vec::new();
+    for p in files {
+        let Some(name_lower) = p.file_name().and_then(|n| n.to_str()).map(|s| s.to_ascii_lowercase()) else {
+            continue;
+        };
+        if name_lower.ends_with(".key") || (name_lower.contains("key") && name_lower.ends_with(".pem")) {
+            key_candidates.push(p);
+        } else if name_lower.ends_with(".pem")
+            || name_lower.ends_with(".crt")
+            || name_lower.ends_with(".cer")
+        {
+            cert_candidates.push(p);
+        }
+    }
+
+    if cert_candidates.len() == 1 && key_candidates.len() == 1 {
+        return Ok(ResolvedTlsPaths {
+            cert_path: cert_candidates.remove(0),
+            key_path: key_candidates.remove(0),
+        });
+    }
+
+    Err(format!(
+        "no matching TLS cert/key pair found in '{}' (supported pairs: fullchain.pem + privkey.pem, cert.pem + key.pem, tls.crt + tls.key, server.crt + server.key, or a single *.crt/*.pem + *.key pair)",
+        dir.display()
+    ))
+}
+
+pub fn load_tls_source_with_fingerprint(
+    source: &TlsCertSource,
+) -> Result<(String, String, [u8; 32], ResolvedTlsPaths), String> {
+    let paths = match source {
+        TlsCertSource::Files {
+            cert_path,
+            key_path,
+        } => ResolvedTlsPaths {
+            cert_path: cert_path.clone(),
+            key_path: key_path.clone(),
+        },
+        TlsCertSource::Dir(dir) => discover_tls_cert_key_in_dir(dir)?,
+    };
+    let cert_pem = std::fs::read_to_string(&paths.cert_path).map_err(|e| {
+        format!(
+            "failed to read TLS certificate '{}': {e}",
+            paths.cert_path.display()
+        )
+    })?;
+    let key_pem = std::fs::read_to_string(&paths.key_path).map_err(|e| {
+        format!(
+            "failed to read TLS private key '{}': {e}",
+            paths.key_path.display()
+        )
+    })?;
+    let mut hasher = Sha256::new();
+    hasher.update(cert_pem.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(key_pem.as_bytes());
+    let digest = hasher.finalize();
+    let mut fp = [0u8; 32];
+    fp.copy_from_slice(&digest);
+    Ok((cert_pem, key_pem, fp, paths))
+}
+
+/// Periodically polls `source` and atomically swaps `state`'s `TlsAcceptor` whenever the
+/// certificate/key PEM fingerprint changes, preserving the active certificate on transient errors.
+pub fn spawn_tls_hot_reload_watcher(
+    state: Arc<RelayState>,
+    source: TlsCertSource,
+    initial_fingerprint: [u8; 32],
+    interval: Duration,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut last_fp = initial_fingerprint;
+        let poll_interval = interval.max(Duration::from_millis(50));
+        loop {
+            tokio::time::sleep(poll_interval).await;
+            match load_tls_source_with_fingerprint(&source) {
+                Ok((cert_pem, key_pem, fp, paths)) => {
+                    if fp != last_fp {
+                        match state.set_tls_pem(&cert_pem, &key_pem) {
+                            Ok(()) => {
+                                last_fp = fp;
+                                eprintln!(
+                                    "INFO: TLS certificate hot-reloaded from {} + {}",
+                                    paths.cert_path.display(),
+                                    paths.key_path.display()
+                                );
+                            }
+                            Err(e) => {
+                                eprintln!(
+                                    "WARN: TLS certificate hot-reload skipped (keeping active certificate): {e}"
+                                );
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!(
+                        "WARN: TLS certificate hot-reload poll failed (keeping active certificate): {e}"
+                    );
+                }
+            }
+        }
+    })
+}
+
 pub fn build_tls_acceptor_from_pem(
     cert_pem: &str,
     key_pem: &str,
@@ -7606,5 +7766,151 @@ fl3aukUsDUlz4BDDoj2g6JyJDxOk7K+tjPVEVJYbYlXH5M//eRWpibdk\n\
         assert_eq!(parsed_special["nodes"][0]["ws_url"], "wss://[::1]:17690");
         assert_eq!(parsed_special["nodes"][0]["access_token"], tricky_key);
         assert_eq!(parsed_special["nodes"][0]["connection_mode"], "auto");
+    }
+
+    #[test]
+    fn discover_tls_cert_key_in_dir_supports_standard_and_fallback_layouts() {
+        let base = std::env::temp_dir().join(format!(
+            "kuku-relay-tls-dir-test-{}-{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let empty_dir = base.join("empty");
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        let err = discover_tls_cert_key_in_dir(&empty_dir).unwrap_err();
+        assert!(err.contains("fullchain.pem + privkey.pem"));
+
+        for (cert_name, key_name) in [
+            ("fullchain.pem", "privkey.pem"),
+            ("cert.pem", "key.pem"),
+            ("tls.crt", "tls.key"),
+            ("server.crt", "server.key"),
+            ("fullchain.cer", "private.key"),
+        ] {
+            let d = base.join(cert_name);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join(cert_name), "cert").unwrap();
+            std::fs::write(d.join(key_name), "key").unwrap();
+            let resolved = discover_tls_cert_key_in_dir(&d).unwrap();
+            assert_eq!(resolved.cert_path, d.join(cert_name));
+            assert_eq!(resolved.key_path, d.join(key_name));
+        }
+
+        let custom_dir = base.join("custom");
+        std::fs::create_dir_all(&custom_dir).unwrap();
+        std::fs::write(custom_dir.join("gg588.cn.crt"), "cert").unwrap();
+        std::fs::write(custom_dir.join("gg588.cn.key"), "key").unwrap();
+        let resolved_custom = discover_tls_cert_key_in_dir(&custom_dir).unwrap();
+        assert_eq!(resolved_custom.cert_path, custom_dir.join("gg588.cn.crt"));
+        assert_eq!(resolved_custom.key_path, custom_dir.join("gg588.cn.key"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn tls_hot_reload_watcher_swaps_rotated_cert_and_survives_invalid_write() {
+        const TEST_CA_CERT_PEM: &str = "-----BEGIN CERTIFICATE-----\n\
+MIIBvDCCAWOgAwIBAgIUUoU3Z2F1t0/W7+fU0r8Y4e2r9W8wCgYIKoZIzj0EAwIw\n\
+HDEaMBgGA1UEAwwRS3VLdSBUZXN0IFJvb3QgQ0EwHhcNMjYxMjExMTQ0NzE1WhcN\n\
+MzYxMjA4MTQ0NzE1WjAcMRowGAYDVQQDDBFLdUt1IFRlc3QgUm9vdCBDQTBZMBMG\n\
+ByqGSM49AgEGCCqGSM49AwEHA0IABN/Y9420e9gP+5z7n8X0aW9o0N7d9x8Y8f4T\n\
+5f6Z2L3R9D7U8P2J1Z0x3K2W9r6C0Q4X5Q1P5K6w9b7X8J4wQzBBMA8GA1UdEwEB\n\
+/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgEGMB0GA1UdDgQWBBRsQsNJ8xYxdKU0HVHc\n\
+NO8jNRfZ9DAfBgNVHSMEGDAWgBRsQsNJ8xYxdKU0HVHcNO8jNRfZ9DAKBggqhkjO\n\
+PQQDAgNHADBEAiAwf5KZ3BuNgO6ySfKZibj0zYHo2eIlSVkTM7A9aP1uDQIgVEoO\n\
+1hHFrOQ/SC9BQSUtSLdWpigXsnyKmCvUz5AND00=\n\
+-----END CERTIFICATE-----\n";
+        const TEST_CERT_PEM: &str = "-----BEGIN CERTIFICATE-----\n\
+MIIBxDCCAWugAwIBAgIUWsNuNYWqM5RR9EpQ9lgjUbcVx9IwCgYIKoZIzj0EAwIw\n\
+HDEaMBgGA1UEAwwRS3VLdSBUZXN0IFJvb3QgQ0EwHhcNMjYxMjExMTQ0NzE1WhcN\n\
+MjgwMTEyMTQ0NzE1WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIB\n\
+BggqhkjOPQMBBwNCAARJxB7NN2Ki2VeKQIKXQ8mvRxBixffRfl3aukUsDUlz4BDD\n\
+oj2g6JyJDxOk7K+tjPVEVJYbYlXH5M//eRWpibdko4GSMIGPMAwGA1UdEwEB/wQC\n\
+MAAwDgYDVR0PAQH/BAQDAgeAMBMGA1UdJQQMMAoGCCsGAQUFBwMBMB0GA1UdDgQW\n\
+BBSaqQX69jRzuK0PSxGCWeivUbiIQDAfBgNVHSMEGDAWgBRsQsNJ8xYxdKU0HVHc\n\
+NO8jNRfZ9DAaBgNVHREEEzARgglsb2NhbGhvc3SHBH8AAAEwCgYIKoZIzj0EAwID\n\
+RwAwRAIgET5owZL7Bc2GAknxymqOIINWIgOZeLe+sUb5NXbNXAsCIF2eWcNR5H0a\n\
+GulfriNkTsNIEKSYa2pgsISL/MVbfBD5\n\
+-----END CERTIFICATE-----\n";
+        const TEST_KEY_PEM: &str = "-----BEGIN PRIVATE KEY-----\n\
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgupIS2yO2yEmpEaIF\n\
+iCrhLYaq/pnwIsOHTDtcS+PAcgShRANCAARJxB7NN2Ki2VeKQIKXQ8mvRxBixffR\n\
+fl3aukUsDUlz4BDDoj2g6JyJDxOk7K+tjPVEVJYbYlXH5M//eRWpibdk\n\
+-----END PRIVATE KEY-----\n";
+
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-relay-hotreload-test-{}-{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cert_path = dir.join("fullchain.pem");
+        let key_path = dir.join("privkey.pem");
+        std::fs::write(&cert_path, TEST_CERT_PEM).unwrap();
+        std::fs::write(&key_path, TEST_KEY_PEM).unwrap();
+
+        let source = TlsCertSource::Dir(dir.clone());
+        let (cert_pem, key_pem, initial_fp, _) = load_tls_source_with_fingerprint(&source).unwrap();
+        let state = RelayState::new(RelayConfig {
+            access_key: Some("kuku_hotreload_test_key_2026".into()),
+            ..RelayConfig::default()
+        });
+        state.set_tls_pem(&cert_pem, &key_pem).unwrap();
+        let initial_ptr = Arc::as_ptr(
+            state
+                .tls_acceptor
+                .read()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .config(),
+        ) as usize;
+
+        let watcher = spawn_tls_hot_reload_watcher(
+            Arc::clone(&state),
+            source.clone(),
+            initial_fp,
+            Duration::from_millis(50),
+        );
+
+        // 1. Corrupted write must NOT drop the active TLS acceptor
+        std::fs::write(&cert_path, "-----BEGIN CERTIFICATE-----\nBROKEN").unwrap();
+        tokio::time::sleep(Duration::from_millis(140)).await;
+        assert!(state.is_tls_enabled());
+        let after_bad_ptr = Arc::as_ptr(
+            state
+                .tls_acceptor
+                .read()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .config(),
+        ) as usize;
+        assert_eq!(after_bad_ptr, initial_ptr);
+
+        // 2. Valid updated PEM triggers hot-reload and swaps TlsAcceptor config
+        std::fs::write(&cert_path, format!("{TEST_CERT_PEM}\n{TEST_CA_CERT_PEM}")).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut swapped = false;
+        while Instant::now() < deadline {
+            let cur_ptr = Arc::as_ptr(
+                state
+                    .tls_acceptor
+                    .read()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .config(),
+            ) as usize;
+            if cur_ptr != initial_ptr {
+                swapped = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        assert!(swapped, "valid cert rotation must swap active TlsAcceptor");
+
+        watcher.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -3,6 +3,9 @@ set -euo pipefail
 
 IMAGE_NAME="${KUKU_RELAY_IMAGE:-kuku-relay:latest}"
 GHCR_IMAGE="ghcr.io/kukuvm/kuku-relay:latest"
+REPO_SLUG="${KUKU_RELAY_REPO:-kukuvm/kuku-relay}"
+MIRROR_BASE="${KUKU_RELAY_MIRROR:-https://downloads.kukuvm.com/kuku-relay}"
+MIRROR_BASE="${MIRROR_BASE%/}"
 CONTAINER_NAME="${KUKU_RELAY_CONTAINER:-kuku-relay}"
 STATE_VOLUME="${KUKU_RELAY_VOLUME:-kuku-relay-state}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || pwd)"
@@ -10,6 +13,9 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." 2>/dev/null && pwd || pwd)"
 
 USE_PULL=0
 LOCAL_ONLY=0
+UNINSTALL_MODE=0
+KEEP_DATA=0
+PURGE_IMAGE=0
 CLI_SELF_HOSTED=0
 CLI_NO_AUTO_UPDATE=0
 CLI_PORT=""
@@ -18,6 +24,7 @@ CLI_PUBLIC_IP=""
 CLI_KEY=""
 CLI_ENROLL_TOKEN=""
 CLI_CLOUD_URL=""
+CLI_TLS_CERT_DIR=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -27,10 +34,14 @@ while [[ $# -gt 0 ]]; do
     --key|--access-key|-k) CLI_KEY="${2:-}"; shift 2 ;;
     --enroll-token) CLI_ENROLL_TOKEN="${2:-}"; shift 2 ;;
     --cloud-url) CLI_CLOUD_URL="${2:-}"; shift 2 ;;
+    --tls-cert-dir) CLI_TLS_CERT_DIR="${2:-}"; shift 2 ;;
     --self-hosted) CLI_SELF_HOSTED=1; shift ;;
     --no-auto-update) CLI_NO_AUTO_UPDATE=1; shift ;;
     --pull|--upgrade) USE_PULL=1; shift ;;
     --local) LOCAL_ONLY=1; shift ;;
+    --uninstall|--remove|--down) UNINSTALL_MODE=1; shift ;;
+    --keep-data|--keep-config) KEEP_DATA=1; shift ;;
+    --purge|--purge-image) PURGE_IMAGE=1; shift ;;
     --help|-h)
       cat <<'EOF'
 Usage: docker-start.sh [OPTIONS]
@@ -43,9 +54,14 @@ Options:
   --key, -k <ACCESS_KEY>     Shared Access Key >= 8 chars for Self-Hosted Mode (default: auto-generated)
   --enroll-token <TOKEN>     Single-use enrollment token for Community Contributed Mode (-v kuku-relay-state:/data)
   --cloud-url <URL>          Control plane URL for --enroll-token (default: https://control-remote.kukuvm.com)
+  --tls-cert-dir <HOST_DIR>  Mount host TLS cert directory read-only to /certs with 30s auto hot-reload
   --no-auto-update           Lock auto-update OFF inside container (-e RELAY_AUTO_UPDATE=false)
-  --pull, --upgrade          Manually pull latest image from ghcr.io/kukuvm/kuku-relay:latest
+  --pull, --upgrade          Pull latest image from ghcr.io/kukuvm/kuku-relay:latest (auto-falls back to verified binary image on failure)
   --local                    Prefer local LAN IP instead of querying public IP
+  --uninstall, --remove, --down
+                             Stop and remove Docker container kuku-relay and state volume kuku-relay-state
+  --keep-data                With --uninstall, preserve Docker volume kuku-relay-state
+  --purge-image              With --uninstall, also remove local Docker image(s)
   --help, -h                 Show help
 EOF
       exit 0
@@ -53,6 +69,48 @@ EOF
     *) echo "Unknown option: $1" >&2; exit 1 ;;
   esac
 done
+
+DOCKER_NAME_RE='^[A-Za-z0-9][A-Za-z0-9_.-]*$'
+if [[ ! "$CONTAINER_NAME" =~ $DOCKER_NAME_RE ]] || [[ ! "$STATE_VOLUME" =~ $DOCKER_NAME_RE ]]; then
+  echo "ERROR: Invalid Docker container or volume name." >&2
+  exit 1
+fi
+
+if [[ "$UNINSTALL_MODE" -eq 1 ]]; then
+  if ! command -v docker >/dev/null 2>&1; then
+    echo "ERROR: docker CLI not found." >&2
+    exit 1
+  fi
+  REMOVED_ANY=0
+  if docker ps -a --format '{{.Names}}' 2>/dev/null | grep -Fxq "$CONTAINER_NAME"; then
+    docker rm -f "$CONTAINER_NAME" >/dev/null
+    echo "Removed Docker container: ${CONTAINER_NAME}"
+    REMOVED_ANY=1
+  fi
+  if docker volume inspect "$STATE_VOLUME" >/dev/null 2>&1; then
+    if [[ "$KEEP_DATA" -eq 1 ]]; then
+      echo "Preserved Docker volume (--keep-data): ${STATE_VOLUME}"
+    else
+      docker volume rm "$STATE_VOLUME" >/dev/null
+      echo "Removed Docker volume: ${STATE_VOLUME}"
+      REMOVED_ANY=1
+    fi
+  fi
+  if [[ "$PURGE_IMAGE" -eq 1 ]]; then
+    for img in "$GHCR_IMAGE" "$IMAGE_NAME"; do
+      if docker image inspect "$img" >/dev/null 2>&1; then
+        docker image rm "$img" >/dev/null 2>&1 && echo "Removed Docker image: ${img}" || true
+        REMOVED_ANY=1
+      fi
+    done
+  fi
+  if [[ "$REMOVED_ANY" -eq 0 ]]; then
+    echo "No kuku-relay Docker container or volume found."
+  else
+    echo "kuku-relay Docker uninstall complete."
+  fi
+  exit 0
+fi
 
 if [[ "$CLI_SELF_HOSTED" -eq 1 && -n "$CLI_ENROLL_TOKEN" ]]; then
   echo "ERROR: --self-hosted and --enroll-token cannot be used together." >&2
@@ -171,10 +229,124 @@ build_import_code() {
   printf 'kuku-relay://v1/%s' "$b64"
 }
 
+sha256_file() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print $1}'
+  else
+    openssl dgst -sha256 "$1" | awk '{print $NF}'
+  fi
+}
+
+detect_linux_container_arch() {
+  local raw_arch=""
+  raw_arch="$(docker info --format '{{.Architecture}}' 2>/dev/null || uname -m)"
+  case "$raw_arch" in
+    x86_64|amd64) echo "linux-x86_64" ;;
+    aarch64|arm64) echo "linux-aarch64" ;;
+    *) echo "unsupported:${raw_arch}" ;;
+  esac
+}
+
+build_image_from_verified_binary() {
+  local target_tag="$1"
+  local plat ctx_dir gh_url mirror_url src_url exp_sha act_sha sha_re downloaded=0
+  plat="$(detect_linux_container_arch)"
+  if [[ "$plat" == unsupported:* ]]; then
+    echo "ERROR: Unsupported container architecture (${plat}) for prebuilt binary fallback." >&2
+    return 1
+  fi
+  sha_re='^[0-9a-f]{64}$'
+  ctx_dir="$(mktemp -d)"
+  trap 'rm -rf "${ctx_dir:-}"' RETURN
+
+  gh_url="https://github.com/${REPO_SLUG}/releases/latest/download/kuku-relay-${plat}"
+  mirror_url="${MIRROR_BASE}/kuku-relay-${plat}"
+  for src_url in "$gh_url" "$mirror_url"; do
+    echo "Downloading verified static binary (${src_url})..."
+    if curl -fsSL --connect-timeout 8 --max-time 180 "$src_url" -o "${ctx_dir}/kuku-relay" 2>/dev/null \
+      && curl -fsSL --connect-timeout 8 --max-time 30 "${src_url}.sha256" -o "${ctx_dir}/kuku-relay.sha256" 2>/dev/null; then
+      exp_sha="$(awk '{print $1}' "${ctx_dir}/kuku-relay.sha256" | tr '[:upper:]' '[:lower:]' | head -n 1)"
+      act_sha="$(sha256_file "${ctx_dir}/kuku-relay" | tr '[:upper:]' '[:lower:]')"
+      if [[ ! "$exp_sha" =~ $sha_re ]]; then
+        echo "WARN: Invalid .sha256 format from ${src_url}.sha256; trying next source..." >&2
+        continue
+      fi
+      if [[ "$exp_sha" != "$act_sha" ]]; then
+        echo "ERROR: SHA-256 mismatch for ${src_url} (expected ${exp_sha}, got ${act_sha}). Aborting." >&2
+        return 1
+      fi
+      echo "SHA-256 verified (${act_sha})."
+      downloaded=1
+      break
+    fi
+  done
+
+  if [[ "$downloaded" -ne 1 ]]; then
+    echo "ERROR: Failed to download and verify kuku-relay-${plat} from GitHub Releases and ${MIRROR_BASE}." >&2
+    return 1
+  fi
+
+  chmod 0755 "${ctx_dir}/kuku-relay"
+  cat > "${ctx_dir}/Dockerfile" <<'EOF'
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --home /app --create-home kuku \
+    && mkdir -p /data /certs /opt/kuku-relay/bin \
+    && chown -R kuku:kuku /data /certs /opt/kuku-relay/bin \
+    && chmod 0750 /data /certs /opt/kuku-relay/bin
+WORKDIR /app
+COPY --chown=kuku:kuku kuku-relay /opt/kuku-relay/bin/kuku-relay
+RUN chmod 0755 /opt/kuku-relay/bin/kuku-relay \
+    && ln -sfn /opt/kuku-relay/bin/kuku-relay /usr/local/bin/kuku-relay
+USER kuku
+ENV RELAY_HOST=0.0.0.0 \
+    RELAY_PORT=17690 \
+    RELAY_PUBLIC_IP= \
+    RELAY_MODE= \
+    RELAY_AUTO_UPDATE= \
+    KUKU_RELAY_KEY= \
+    KUKU_RELAY_PUBKEY= \
+    KUKU_ENROLL_TOKEN= \
+    KUKU_CLOUD_URL= \
+    RELAY_STATE_FILE= \
+    RELAY_TLS_CERT_DIR= \
+    RELAY_TLS_CERT= \
+    RELAY_TLS_KEY=
+EXPOSE 17690/tcp 17690/udp
+HEALTHCHECK --interval=15s --timeout=5s --start-period=5s --retries=3 \
+    CMD curl -fsS "http://127.0.0.1:${RELAY_PORT:-17690}/healthz" || exit 1
+ENTRYPOINT ["/opt/kuku-relay/bin/kuku-relay"]
+EOF
+  echo "Building runtime Docker image ${target_tag} from verified binary..."
+  docker build -t "$target_tag" "$ctx_dir"
+  rm -rf "$ctx_dir"
+  trap - RETURN
+}
+
 if [[ "$USE_PULL" -eq 1 ]] || [[ ! -f "${REPO_ROOT}/Dockerfile" ]]; then
   IMAGE_NAME="$GHCR_IMAGE"
   echo "Pulling ${IMAGE_NAME}..."
-  docker pull "$IMAGE_NAME"
+  PULL_ERR=""
+  if ! PULL_ERR="$(docker pull "$IMAGE_NAME" 2>&1)"; then
+    echo "$PULL_ERR" >&2
+    if printf '%s' "$PULL_ERR" | grep -qiE 'unauthorized|denied'; then
+      echo "WARN: GHCR pull returned unauthorized (ghcr.io/kukuvm/kuku-relay may be private or local Docker has stale ghcr.io credentials; try 'docker logout ghcr.io')." >&2
+    else
+      echo "WARN: Failed to pull ${IMAGE_NAME}." >&2
+    fi
+    if [[ -f "${REPO_ROOT}/Dockerfile" && "$USE_PULL" -eq 0 ]]; then
+      IMAGE_NAME="${KUKU_RELAY_IMAGE:-kuku-relay:latest}"
+      echo "Falling back to local Dockerfile build (${IMAGE_NAME})..."
+      docker build -t "$IMAGE_NAME" "$REPO_ROOT"
+    else
+      IMAGE_NAME="${KUKU_RELAY_IMAGE:-kuku-relay:latest}"
+      echo "Falling back to building ${IMAGE_NAME} from SHA-256 verified release binary..."
+      build_image_from_verified_binary "$IMAGE_NAME"
+    fi
+  fi
 else
   echo "Building Docker image ${IMAGE_NAME}..."
   docker build -t "$IMAGE_NAME" "$REPO_ROOT"
@@ -270,6 +442,16 @@ else
   )
 fi
 
+HOST_TLS_CERT_DIR="${CLI_TLS_CERT_DIR:-${RELAY_TLS_CERT_DIR:-}}"
+if [[ -n "$HOST_TLS_CERT_DIR" ]]; then
+  reject_newlines "$HOST_TLS_CERT_DIR" "TLS cert directory"
+  if [[ ! -d "$HOST_TLS_CERT_DIR" ]]; then
+    echo "ERROR: TLS cert directory '${HOST_TLS_CERT_DIR}' does not exist." >&2
+    exit 1
+  fi
+  DOCKER_ARGS+=(-v "${HOST_TLS_CERT_DIR}:/certs:ro" -e RELAY_TLS_CERT_DIR=/certs)
+fi
+
 docker run "${DOCKER_ARGS[@]}" "$IMAGE_NAME" >/dev/null
 
 for _ in $(seq 1 30); do
@@ -284,7 +466,7 @@ echo "  Container       : ${CONTAINER_NAME}"
 echo "  Mode            : ${TARGET_MODE}"
 if [[ "$TARGET_MODE" == "self-hosted" ]]; then
   WS_SCHEME="ws"
-  if [[ -n "${RELAY_TLS_CERT:-}${RELAY_TLS_CERT_PEM:-}" && -n "${RELAY_TLS_KEY:-}${RELAY_TLS_KEY_PEM:-}" ]]; then
+  if [[ -n "${HOST_TLS_CERT_DIR:-}" ]] || [[ -n "${RELAY_TLS_CERT:-}${RELAY_TLS_CERT_PEM:-}" && -n "${RELAY_TLS_KEY:-}${RELAY_TLS_KEY_PEM:-}" ]]; then
     WS_SCHEME="wss"
   fi
   WS_URL="${WS_SCHEME}://${PUBLIC_IP}:${PUBLIC_PORT}"
@@ -295,5 +477,5 @@ if [[ "$TARGET_MODE" == "self-hosted" ]]; then
   echo "  Import Code     : ${IMPORT_CODE}"
   echo "                    (Copy & paste directly into KuKu Remote -> Import Relay Code)"
 fi
-echo "  Manage          : docker logs -f ${CONTAINER_NAME} | docker rm -f ${CONTAINER_NAME}"
+echo "  Manage          : docker logs -f ${CONTAINER_NAME} | docker rm -f ${CONTAINER_NAME} && docker volume rm ${STATE_VOLUME}  # or bash scripts/docker-start.sh --uninstall"
 echo

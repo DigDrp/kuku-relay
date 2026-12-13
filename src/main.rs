@@ -433,6 +433,7 @@ async fn main() {
                --public-ip <HOST>       Public IP or domain displayed in connection summary (or RELAY_PUBLIC_IP)\n  \
                --pubkey <HEX>           Optional 64-hex Ed25519 public key fingerprint (or KUKU_RELAY_PUBKEY)\n  \
                --max-sessions <N>       Optional concurrent session ceiling (0 = unlimited, default: 0)\n  \
+               --tls-cert-dir <DIR>     Optional TLS certificate directory for single-port WSS + HTTPS mode with 30s auto hot-reload (or RELAY_TLS_CERT_DIR)\n  \
                --tls-cert <PATH>        Optional TLS fullchain PEM for single-port WSS + HTTPS mode (or RELAY_TLS_CERT)\n  \
                --tls-key <PATH>         Optional TLS private key PEM for single-port WSS + HTTPS mode (or RELAY_TLS_KEY)\n  \
                --trust-proxy            Honor X-Forwarded-For / X-Real-IP from local reverse proxies\n  \
@@ -669,35 +670,68 @@ async fn main() {
         std::process::exit(1);
     });
 
-    let tls_cert_pem = cli_flag(&args, "--tls-cert")
+    let tls_cert_file = cli_flag(&args, "--tls-cert")
         .map(str::to_owned)
-        .or_else(|| non_empty_env("RELAY_TLS_CERT"))
-        .map(|p| {
-            std::fs::read_to_string(&p).unwrap_or_else(|e| {
-                eprintln!("FATAL: failed to read TLS certificate '{p}': {e}");
-                std::process::exit(1);
-            })
-        })
-        .or_else(|| non_empty_env("RELAY_TLS_CERT_PEM"));
-    let tls_key_pem = cli_flag(&args, "--tls-key")
+        .or_else(|| non_empty_env("RELAY_TLS_CERT"));
+    let tls_key_file = cli_flag(&args, "--tls-key")
         .map(str::to_owned)
-        .or_else(|| non_empty_env("RELAY_TLS_KEY"))
-        .map(|p| {
-            std::fs::read_to_string(&p).unwrap_or_else(|e| {
-                eprintln!("FATAL: failed to read TLS private key '{p}': {e}");
-                std::process::exit(1);
-            })
-        })
-        .or_else(|| non_empty_env("RELAY_TLS_KEY_PEM"));
-    if tls_cert_pem.is_some() != tls_key_pem.is_some() {
+        .or_else(|| non_empty_env("RELAY_TLS_KEY"));
+    let tls_cert_dir = cli_flag(&args, "--tls-cert-dir")
+        .map(str::to_owned)
+        .or_else(|| non_empty_env("RELAY_TLS_CERT_DIR"));
+
+    if tls_cert_file.is_some() != tls_key_file.is_some() {
         eprintln!("FATAL: --tls-cert and --tls-key must be provided together");
         std::process::exit(1);
     }
-    if let (Some(cert_pem), Some(key_pem)) = (tls_cert_pem.as_deref(), tls_key_pem.as_deref()) {
-        state.set_tls_pem(cert_pem, key_pem).unwrap_or_else(|e| {
+
+    let mut tls_watcher_handle: Option<tokio::task::JoinHandle<()>> = None;
+    let file_or_dir_tls_source = match (tls_cert_file, tls_key_file, tls_cert_dir) {
+        (Some(cert_p), Some(key_p), _) => Some(kuku_relay::TlsCertSource::Files {
+            cert_path: std::path::PathBuf::from(cert_p),
+            key_path: std::path::PathBuf::from(key_p),
+        }),
+        (None, None, Some(dir_p)) => Some(kuku_relay::TlsCertSource::Dir(std::path::PathBuf::from(
+            dir_p,
+        ))),
+        _ => None,
+    };
+
+    if let Some(source) = file_or_dir_tls_source {
+        let (cert_pem, key_pem, initial_fp, resolved) =
+            kuku_relay::load_tls_source_with_fingerprint(&source).unwrap_or_else(|e| {
+                eprintln!("FATAL: {e}");
+                std::process::exit(1);
+            });
+        state.set_tls_pem(&cert_pem, &key_pem).unwrap_or_else(|e| {
             eprintln!("FATAL: {e}");
             std::process::exit(1);
         });
+        eprintln!(
+            "INFO: TLS enabled from {} + {} (30s auto hot-reload active)",
+            resolved.cert_path.display(),
+            resolved.key_path.display()
+        );
+        tls_watcher_handle = Some(kuku_relay::spawn_tls_hot_reload_watcher(
+            std::sync::Arc::clone(&state),
+            source,
+            initial_fp,
+            std::time::Duration::from_secs(30),
+        ));
+    } else {
+        let tls_cert_pem = non_empty_env("RELAY_TLS_CERT_PEM");
+        let tls_key_pem = non_empty_env("RELAY_TLS_KEY_PEM");
+        if tls_cert_pem.is_some() != tls_key_pem.is_some() {
+            eprintln!("FATAL: RELAY_TLS_CERT_PEM and RELAY_TLS_KEY_PEM must be provided together");
+            std::process::exit(1);
+        }
+        if let (Some(cert_pem), Some(key_pem)) = (tls_cert_pem.as_deref(), tls_key_pem.as_deref())
+        {
+            state.set_tls_pem(cert_pem, key_pem).unwrap_or_else(|e| {
+                eprintln!("FATAL: {e}");
+                std::process::exit(1);
+            });
+        }
     }
     let tls_enabled = state.is_tls_enabled();
 
@@ -753,6 +787,9 @@ async fn main() {
     .expect("kuku-relay server error");
     if let Some(uh) = udp_handle {
         uh.abort();
+    }
+    if let Some(th) = tls_watcher_handle {
+        th.abort();
     }
 }
 

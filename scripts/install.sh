@@ -16,6 +16,8 @@ DAEMON_MODE=0
 SYSTEMD_MODE=0
 LOCAL_ONLY=0
 BUILD_FROM_SOURCE=0
+UNINSTALL_MODE=0
+UNINSTALL_ARGS=()
 CLI_SELF_HOSTED=0
 CLI_NO_AUTO_UPDATE=0
 CLI_AUTO_UPDATE_EXPLICIT=0
@@ -26,6 +28,9 @@ CLI_PUBLIC_IP=""
 CLI_KEY=""
 CLI_ENROLL_TOKEN=""
 CLI_CLOUD_URL=""
+CLI_TLS_CERT_DIR=""
+CLI_TLS_CERT=""
+CLI_TLS_KEY=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -35,6 +40,9 @@ while [[ $# -gt 0 ]]; do
     --key|--access-key|-k) CLI_KEY="${2:-}"; shift 2 ;;
     --enroll-token) CLI_ENROLL_TOKEN="${2:-}"; shift 2 ;;
     --cloud-url) CLI_CLOUD_URL="${2:-}"; shift 2 ;;
+    --tls-cert-dir) CLI_TLS_CERT_DIR="${2:-}"; shift 2 ;;
+    --tls-cert) CLI_TLS_CERT="${2:-}"; shift 2 ;;
+    --tls-key) CLI_TLS_KEY="${2:-}"; shift 2 ;;
     --self-hosted) CLI_SELF_HOSTED=1; shift ;;
     --no-auto-update) CLI_NO_AUTO_UPDATE=1; CLI_AUTO_UPDATE_EXPLICIT=1; shift ;;
     --auto-update) CLI_NO_AUTO_UPDATE=0; CLI_AUTO_UPDATE_EXPLICIT=1; shift ;;
@@ -43,6 +51,15 @@ while [[ $# -gt 0 ]]; do
     --local) LOCAL_ONLY=1; shift ;;
     --build-from-source) BUILD_FROM_SOURCE=1; shift ;;
     --save-env) SAVE_ENV_PATH="${2:-}"; shift 2 ;;
+    --uninstall|--remove) UNINSTALL_MODE=1; shift ;;
+    --keep-config|--keep-data|--keep-user|--no-docker|--docker-only|--purge|--purge-image|--dry-run)
+      UNINSTALL_ARGS+=("$1")
+      shift
+      ;;
+    --container|--volume)
+      UNINSTALL_ARGS+=("$1" "${2:-}")
+      shift 2
+      ;;
     --help|-h)
       cat <<'EOF'
 Usage: install.sh [OPTIONS]
@@ -59,6 +76,9 @@ Options:
   --key, -k <ACCESS_KEY>     Shared Access Key >= 8 chars for Self-Hosted Mode (default: auto-generated)
   --enroll-token <TOKEN>     Single-use enrollment token to run/switch into Community Contributed Mode
   --cloud-url <URL>          Control plane URL for --enroll-token (default: https://control-remote.kukuvm.com)
+  --tls-cert-dir <DIR>       Optional TLS cert directory (fullchain.pem + privkey.pem, 30s auto hot-reload)
+  --tls-cert <PATH>          Optional TLS fullchain PEM path (pair with --tls-key)
+  --tls-key <PATH>           Optional TLS private key PEM path (pair with --tls-cert)
   --no-auto-update           Lock auto-update OFF locally (sets RELAY_AUTO_UPDATE=false & root-owned read-only bin dir)
   --auto-update              Re-enable dual-signed auto-update in Community Contributed Mode (default in Contributed Mode)
   --systemd                  Install/update hardened non-root systemd service (/etc/kuku-relay/kuku-relay.env)
@@ -66,6 +86,8 @@ Options:
   --local                    Prefer local LAN IP instead of querying public IP
   --build-from-source        Compile locally with cargo instead of downloading release binary
   --save-env <PATH>          Save configuration to an env file (mode 0600)
+  --uninstall, --remove      Stop and remove kuku-relay service, binary, config, user, and Docker container
+  --keep-config              With --uninstall, preserve /etc/kuku-relay, /var/lib/kuku-relay, user, and Docker volume
   --help, -h                 Show help
 EOF
       exit 0
@@ -73,6 +95,275 @@ EOF
     *) echo "Unknown option: $1" >&2; exit 1 ;;
   esac
 done
+
+run_inline_uninstall() {
+  local container_name="${KUKU_RELAY_CONTAINER:-kuku-relay}"
+  local state_volume="${KUKU_RELAY_VOLUME:-kuku-relay-state}"
+  local keep_config=0 keep_user=0 no_docker=0 docker_only=0 purge_images=0 dry_run=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --keep-config|--keep-data) keep_config=1; shift ;;
+      --keep-user) keep_user=1; shift ;;
+      --no-docker) no_docker=1; shift ;;
+      --docker-only) docker_only=1; shift ;;
+      --purge|--purge-image) purge_images=1; shift ;;
+      --container) container_name="${2:-}"; shift 2 ;;
+      --volume) state_volume="${2:-}"; shift 2 ;;
+      --dry-run) dry_run=1; shift ;;
+      *) shift ;;
+    esac
+  done
+
+  if [[ "$docker_only" -eq 1 && "$no_docker" -eq 1 ]]; then
+    echo "ERROR: --docker-only and --no-docker cannot be used together." >&2
+    exit 1
+  fi
+  local docker_name_re='^[A-Za-z0-9][A-Za-z0-9_.-]*$'
+  if [[ ! "$container_name" =~ $docker_name_re ]] || [[ ! "$state_volume" =~ $docker_name_re ]]; then
+    echo "ERROR: Invalid Docker container or volume name." >&2
+    exit 1
+  fi
+
+  local removed_any=0
+  local -a actions=()
+  _rec_act() {
+    removed_any=1
+    actions+=("$1")
+    if [[ "$dry_run" -eq 1 ]]; then
+      echo "[dry-run] $1"
+    else
+      echo "$1"
+    fi
+  }
+  _res_home() {
+    local u="$1" hd=""
+    [[ -n "$u" ]] || return 0
+    if command -v getent >/dev/null 2>&1; then
+      hd="$(getent passwd "$u" 2>/dev/null | awk -F: 'NR==1{print $6}' || true)"
+    elif [[ -r /etc/passwd ]]; then
+      hd="$(awk -F: -v u="$u" '$1==u{print $6; exit}' /etc/passwd 2>/dev/null || true)"
+    fi
+    printf '%s' "$hd"
+  }
+  _is_relay_pid() {
+    local pid="$1" comm=""
+    [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+    kill -0 "$pid" 2>/dev/null || return 1
+    if [[ -r "/proc/${pid}/comm" ]]; then
+      comm="$(cat "/proc/${pid}/comm" 2>/dev/null || true)"
+    elif command -v ps >/dev/null 2>&1; then
+      comm="$(ps -p "$pid" -o comm= 2>/dev/null || true)"
+    fi
+    [[ "$comm" == *kuku-relay* ]]
+  }
+  _stop_pid_file() {
+    local pf="$1" pid=""
+    [[ -f "$pf" ]] || return 0
+    pid="$(tr -d '[:space:]' < "$pf" 2>/dev/null || true)"
+    if [[ -n "$pid" ]] && _is_relay_pid "$pid"; then
+      if [[ "$dry_run" -eq 1 ]]; then
+        _rec_act "Would stop background kuku-relay daemon (PID ${pid})"
+      else
+        _rec_act "Stopping background kuku-relay daemon (PID ${pid})..."
+        kill -TERM "$pid" 2>/dev/null || true
+        local i
+        for ((i = 0; i < 15; i++)); do
+          kill -0 "$pid" 2>/dev/null || break
+          sleep 0.2
+        done
+        kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null || true
+      fi
+    fi
+    if [[ "$dry_run" -eq 1 ]]; then
+      _rec_act "Would remove PID file ${pf}"
+    else
+      rm -f "$pf"
+      _rec_act "Removed PID file ${pf}"
+    fi
+  }
+  _rm_file() {
+    local p="$1" lbl="$2"
+    if [[ -e "$p" || -L "$p" ]]; then
+      if [[ "$dry_run" -eq 1 ]]; then
+        _rec_act "Would remove ${lbl}: ${p}"
+      else
+        rm -f "$p"
+        _rec_act "Removed ${lbl}: ${p}"
+      fi
+    fi
+  }
+
+  if [[ "$docker_only" -eq 0 ]]; then
+    local needs_root=0
+    if [[ -f /etc/systemd/system/kuku-relay.service ]] \
+      || [[ -d /opt/kuku-relay ]] \
+      || [[ -d /etc/kuku-relay ]] \
+      || [[ -d /var/lib/kuku-relay ]] \
+      || id -u kuku-relay >/dev/null 2>&1; then
+      needs_root=1
+    elif [[ -e /usr/local/bin/kuku-relay || -L /usr/local/bin/kuku-relay || -e /usr/local/bin/kuku-relay.prev ]] && [[ ! -w /usr/local/bin ]]; then
+      needs_root=1
+    fi
+    if [[ "$needs_root" -eq 1 && "$(id -u)" -ne 0 && "$dry_run" -eq 0 ]]; then
+      echo "ERROR: System-level kuku-relay installation detected; please re-run with sudo." >&2
+      exit 1
+    fi
+
+    if command -v systemctl >/dev/null 2>&1; then
+      if systemctl is-active --quiet kuku-relay.service 2>/dev/null \
+        || systemctl is-enabled --quiet kuku-relay.service 2>/dev/null \
+        || systemctl is-failed --quiet kuku-relay.service 2>/dev/null \
+        || [[ -f /etc/systemd/system/kuku-relay.service ]]; then
+        if [[ "$dry_run" -eq 1 ]]; then
+          _rec_act "Would stop, disable, and remove systemd service kuku-relay.service"
+        else
+          _rec_act "Stopping and disabling systemd service kuku-relay.service..."
+          systemctl stop kuku-relay.service 2>/dev/null || true
+          systemctl disable kuku-relay.service 2>/dev/null || true
+          if [[ -f /etc/systemd/system/kuku-relay.service ]]; then
+            rm -f /etc/systemd/system/kuku-relay.service
+            _rec_act "Removed /etc/systemd/system/kuku-relay.service"
+          fi
+          systemctl daemon-reload 2>/dev/null || true
+          systemctl reset-failed kuku-relay.service 2>/dev/null || true
+        fi
+      fi
+    fi
+
+    local -a user_homes=()
+    [[ -n "${HOME:-}" && "${HOME}" != "/" ]] && user_homes+=("${HOME%/}")
+    if [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
+      local shome
+      shome="$(_res_home "$SUDO_USER")"
+      shome="${shome%/}"
+      if [[ -n "$shome" && "$shome" != "/" && "$shome" != "${HOME%/}" ]]; then
+        user_homes+=("$shome")
+      fi
+    fi
+    [[ -n "${KUKU_RELAY_PID:-}" ]] && _stop_pid_file "${KUKU_RELAY_PID}"
+    [[ -n "${KUKU_RELAY_LOG:-}" ]] && _rm_file "${KUKU_RELAY_LOG}" "daemon log"
+    for uh in "${user_homes[@]}"; do
+      [[ "${uh}/.kuku-relay.pid" != "${KUKU_RELAY_PID:-}" ]] && _stop_pid_file "${uh}/.kuku-relay.pid"
+      [[ "${uh}/.kuku-relay.log" != "${KUKU_RELAY_LOG:-}" ]] && _rm_file "${uh}/.kuku-relay.log" "daemon log"
+    done
+
+    if [[ -d /opt/kuku-relay ]]; then
+      if [[ "$dry_run" -eq 1 ]]; then
+        _rec_act "Would remove directory /opt/kuku-relay"
+      else
+        rm -rf /opt/kuku-relay
+        _rec_act "Removed directory /opt/kuku-relay"
+      fi
+    fi
+    _rm_file "/usr/local/bin/kuku-relay" "binary/symlink"
+    _rm_file "/usr/local/bin/kuku-relay.prev" "backup binary"
+    for uh in "${user_homes[@]}"; do
+      _rm_file "${uh}/.local/bin/kuku-relay" "user binary"
+      _rm_file "${uh}/.local/bin/kuku-relay.prev" "user backup binary"
+    done
+
+    if [[ "$keep_config" -eq 1 ]]; then
+      [[ -d /etc/kuku-relay ]] && echo "Preserved configuration directory (--keep-config): /etc/kuku-relay"
+      [[ -d /var/lib/kuku-relay ]] && echo "Preserved state directory (--keep-config): /var/lib/kuku-relay"
+    else
+      if [[ -d /etc/kuku-relay ]]; then
+        if [[ "$dry_run" -eq 1 ]]; then
+          _rec_act "Would remove configuration directory /etc/kuku-relay"
+        else
+          rm -rf /etc/kuku-relay
+          _rec_act "Removed configuration directory /etc/kuku-relay"
+        fi
+      fi
+      if [[ -d /var/lib/kuku-relay ]]; then
+        if [[ "$dry_run" -eq 1 ]]; then
+          _rec_act "Would remove state directory /var/lib/kuku-relay"
+        else
+          rm -rf /var/lib/kuku-relay
+          _rec_act "Removed state directory /var/lib/kuku-relay"
+        fi
+      fi
+    fi
+
+    if [[ "$keep_user" -eq 1 || "$keep_config" -eq 1 ]]; then
+      id -u kuku-relay >/dev/null 2>&1 && echo "Preserved system user/group: kuku-relay"
+    else
+      if id -u kuku-relay >/dev/null 2>&1; then
+        if [[ "$dry_run" -eq 1 ]]; then
+          _rec_act "Would remove system user kuku-relay"
+        elif command -v userdel >/dev/null 2>&1 && userdel kuku-relay 2>/dev/null; then
+          _rec_act "Removed system user kuku-relay"
+        fi
+      fi
+      if command -v getent >/dev/null 2>&1 && getent group kuku-relay >/dev/null 2>&1; then
+        if [[ "$dry_run" -eq 1 ]]; then
+          _rec_act "Would remove system group kuku-relay"
+        elif command -v groupdel >/dev/null 2>&1; then
+          groupdel kuku-relay 2>/dev/null && _rec_act "Removed system group kuku-relay" || true
+        fi
+      fi
+    fi
+  fi
+
+  if [[ "$no_docker" -eq 0 ]]; then
+    local docker_ready=0
+    if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+      docker_ready=1
+    elif [[ "$docker_only" -eq 1 ]]; then
+      echo "ERROR: Docker CLI/daemon is not available for --docker-only uninstall." >&2
+      exit 1
+    fi
+    if [[ "$docker_ready" -eq 1 ]]; then
+      if docker ps -a --format '{{.Names}}' 2>/dev/null | grep -Fxq "$container_name"; then
+        if [[ "$dry_run" -eq 1 ]]; then
+          _rec_act "Would remove Docker container ${container_name}"
+        else
+          docker rm -f "$container_name" >/dev/null
+          _rec_act "Removed Docker container ${container_name}"
+        fi
+      fi
+      if docker volume inspect "$state_volume" >/dev/null 2>&1; then
+        if [[ "$keep_config" -eq 1 ]]; then
+          echo "Preserved Docker volume (--keep-config): ${state_volume}"
+        elif [[ "$dry_run" -eq 1 ]]; then
+          _rec_act "Would remove Docker volume ${state_volume}"
+        else
+          docker volume rm "$state_volume" >/dev/null
+          _rec_act "Removed Docker volume ${state_volume}"
+        fi
+      fi
+      if [[ "$purge_images" -eq 1 ]]; then
+        for img in "ghcr.io/kukuvm/kuku-relay:latest" "kuku-relay:latest"; do
+          if docker image inspect "$img" >/dev/null 2>&1; then
+            if [[ "$dry_run" -eq 1 ]]; then
+              _rec_act "Would remove Docker image ${img}"
+            else
+              docker image rm "$img" >/dev/null 2>&1 && _rec_act "Removed Docker image ${img}" || true
+            fi
+          fi
+        done
+      fi
+    fi
+  fi
+
+  if [[ "$removed_any" -eq 0 ]]; then
+    echo "kuku-relay does not appear to be installed on this host."
+    exit 0
+  fi
+  echo
+  if [[ "$dry_run" -eq 1 ]]; then
+    echo "Dry-run complete (${#actions[@]} planned action(s)). No files or services were modified."
+  else
+    echo "kuku-relay uninstall complete (${#actions[@]} item(s) cleaned up)."
+  fi
+  exit 0
+}
+
+if [[ "$UNINSTALL_MODE" -eq 1 ]]; then
+  if [[ -f "${SCRIPT_DIR}/uninstall.sh" ]]; then
+    exec bash "${SCRIPT_DIR}/uninstall.sh" "${UNINSTALL_ARGS[@]}"
+  fi
+  run_inline_uninstall "${UNINSTALL_ARGS[@]}"
+fi
 
 if [[ "$CLI_SELF_HOSTED" -eq 1 && -n "$CLI_ENROLL_TOKEN" ]]; then
   echo "ERROR: --self-hosted and --enroll-token cannot be used together." >&2
@@ -325,6 +616,9 @@ SAVED_KEY=""
 SAVED_ENROLL_TOKEN=""
 SAVED_CLOUD_URL=""
 SAVED_AUTO_UPDATE=""
+SAVED_TLS_CERT_DIR=""
+SAVED_TLS_CERT=""
+SAVED_TLS_KEY=""
 
 load_env_file_safe() {
   local env_file="$1"
@@ -344,6 +638,9 @@ load_env_file_safe() {
       RELAY_PUBLIC_PORT) SAVED_PUBLIC_PORT="$val" ;;
       RELAY_PUBLIC_IP) SAVED_PUBLIC_IP="$val" ;;
       RELAY_AUTO_UPDATE) SAVED_AUTO_UPDATE="$val" ;;
+      RELAY_TLS_CERT_DIR) SAVED_TLS_CERT_DIR="$val" ;;
+      RELAY_TLS_CERT) SAVED_TLS_CERT="$val" ;;
+      RELAY_TLS_KEY) SAVED_TLS_KEY="$val" ;;
       KUKU_RELAY_KEY|SELF_HOSTED_ACCESS_KEY) [[ -z "$SAVED_KEY" ]] && SAVED_KEY="$val" ;;
       KUKU_ENROLL_TOKEN|KUKU_ENROLLMENT_TOKEN) [[ -z "$SAVED_ENROLL_TOKEN" ]] && SAVED_ENROLL_TOKEN="$val" ;;
       KUKU_CLOUD_URL|KUKU_CLOUD_BASE_URL) [[ -z "$SAVED_CLOUD_URL" ]] && SAVED_CLOUD_URL="$val" ;;
@@ -456,6 +753,17 @@ validate_public_ip "$PUBLIC_IP"
 CLOUD_URL="${CLI_CLOUD_URL:-${KUKU_CLOUD_URL:-${KUKU_CLOUD_BASE_URL:-${SAVED_CLOUD_URL:-https://control-remote.kukuvm.com}}}}"
 CLOUD_URL="${CLOUD_URL%/}"
 
+TLS_CERT_DIR="${CLI_TLS_CERT_DIR:-${RELAY_TLS_CERT_DIR:-${SAVED_TLS_CERT_DIR:-}}}"
+TLS_CERT_FILE="${CLI_TLS_CERT:-${RELAY_TLS_CERT:-${SAVED_TLS_CERT:-}}}"
+TLS_KEY_FILE="${CLI_TLS_KEY:-${RELAY_TLS_KEY:-${SAVED_TLS_KEY:-}}}"
+reject_newlines "$TLS_CERT_DIR" "TLS cert directory"
+reject_newlines "$TLS_CERT_FILE" "TLS cert file"
+reject_newlines "$TLS_KEY_FILE" "TLS key file"
+if [[ -n "$TLS_CERT_FILE" || -n "$TLS_KEY_FILE" ]] && [[ -z "$TLS_CERT_FILE" || -z "$TLS_KEY_FILE" ]]; then
+  echo "ERROR: --tls-cert and --tls-key must be provided together." >&2
+  exit 1
+fi
+
 ACCESS_KEY=""
 if [[ "$TARGET_MODE" == "contributed" ]]; then
   if [[ -n "$ENROLL_TOKEN" ]]; then
@@ -508,6 +816,12 @@ EOF
       printf 'RELAY_AUTO_UPDATE=false\n' >> "$tmp_env"
     fi
   fi
+  if [[ -n "$TLS_CERT_FILE" && -n "$TLS_KEY_FILE" ]]; then
+    printf 'RELAY_TLS_CERT=%s\n' "$TLS_CERT_FILE" >> "$tmp_env"
+    printf 'RELAY_TLS_KEY=%s\n' "$TLS_KEY_FILE" >> "$tmp_env"
+  elif [[ -n "$TLS_CERT_DIR" ]]; then
+    printf 'RELAY_TLS_CERT_DIR=%s\n' "$TLS_CERT_DIR" >> "$tmp_env"
+  fi
   chmod 0600 "$tmp_env"
   mv -f "$tmp_env" "$target"
 }
@@ -556,7 +870,10 @@ if [[ "$SYSTEMD_MODE" -eq 1 ]]; then
   fi
 
   install -d -m 0750 -o kuku-relay -g kuku-relay /var/lib/kuku-relay
-  install -d -m 0700 -o root -g root /etc/kuku-relay
+  install -d -m 0750 -o root -g kuku-relay /etc/kuku-relay
+  if [[ -n "$TLS_CERT_DIR" && ( "$TLS_CERT_DIR" == "/etc/kuku-relay/certs" || "$TLS_CERT_DIR" == /etc/kuku-relay/* ) ]]; then
+    install -d -m 0750 -o root -g kuku-relay "$TLS_CERT_DIR"
+  fi
 
   TS="$(date +%s)"
   if [[ "$TARGET_MODE" == "self-hosted" ]]; then
@@ -591,6 +908,16 @@ if [[ "$SYSTEMD_MODE" -eq 1 ]]; then
 
   write_env_file "/etc/kuku-relay/kuku-relay.env"
 
+  SYSTEMD_PROTECT_HOME="yes"
+  for tls_p in "${TLS_CERT_DIR:-}" "${TLS_CERT_FILE:-}" "${TLS_KEY_FILE:-}"; do
+    case "$tls_p" in
+      /root|/root/*|/home|/home/*)
+        SYSTEMD_PROTECT_HOME="read-only"
+        break
+        ;;
+    esac
+  done
+
   cat > /etc/systemd/system/kuku-relay.service <<EOF
 [Unit]
 Description=KuKu Relay High-Performance Dual-Channel Server
@@ -610,7 +937,7 @@ UMask=0077
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
-ProtectHome=yes
+ProtectHome=${SYSTEMD_PROTECT_HOME}
 ProtectKernelTunables=yes
 ProtectControlGroups=yes
 ReadWritePaths=${SYSTEMD_RW_PATHS}
@@ -640,7 +967,7 @@ EOF
   fi
   if [[ "$TARGET_MODE" == "self-hosted" ]]; then
     WS_SCHEME="ws"
-    if [[ -n "${RELAY_TLS_CERT:-}${RELAY_TLS_CERT_PEM:-}" && -n "${RELAY_TLS_KEY:-}${RELAY_TLS_KEY_PEM:-}" ]]; then
+    if [[ -n "${TLS_CERT_DIR:-}" ]] || [[ -n "${TLS_CERT_FILE:-}${RELAY_TLS_CERT_PEM:-}" && -n "${TLS_KEY_FILE:-}${RELAY_TLS_KEY_PEM:-}" ]]; then
       WS_SCHEME="wss"
     fi
     WS_URL="${WS_SCHEME}://${PUBLIC_IP}:${PUBLIC_PORT}"
@@ -654,6 +981,7 @@ EOF
     echo "  Access Key      : ${ACCESS_KEY}"
     echo "  Import Code     : ${IMPORT_CODE}"
     echo "                    (Copy & paste directly into KuKu Remote -> Import Relay Code)"
+    echo "  Uninstall       : curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/uninstall.sh | sudo bash"
     echo "========================================================================"
     echo
   fi
@@ -666,6 +994,11 @@ export RELAY_PUBLIC_PORT="$PUBLIC_PORT"
 export RELAY_PUBLIC_IP="$PUBLIC_IP"
 
 CMD_ARGS=(--port "$PORT" --public-port "$PUBLIC_PORT" --public-ip "$PUBLIC_IP")
+if [[ -n "$TLS_CERT_FILE" && -n "$TLS_KEY_FILE" ]]; then
+  CMD_ARGS+=(--tls-cert "$TLS_CERT_FILE" --tls-key "$TLS_KEY_FILE")
+elif [[ -n "$TLS_CERT_DIR" ]]; then
+  CMD_ARGS+=(--tls-cert-dir "$TLS_CERT_DIR")
+fi
 if [[ "$NO_AUTO_UPDATE" -eq 1 ]]; then
   export RELAY_AUTO_UPDATE="false"
   CMD_ARGS+=(--no-auto-update)
@@ -709,7 +1042,7 @@ if [[ "$DAEMON_MODE" -eq 1 ]]; then
   cat "$LOG_FILE"
   if [[ "$TARGET_MODE" == "self-hosted" ]] && ! grep -Fq "Import Code" "$LOG_FILE" 2>/dev/null; then
     WS_SCHEME="ws"
-    if [[ -n "${RELAY_TLS_CERT:-}${RELAY_TLS_CERT_PEM:-}" && -n "${RELAY_TLS_KEY:-}${RELAY_TLS_KEY_PEM:-}" ]]; then
+    if [[ -n "${TLS_CERT_DIR:-}" ]] || [[ -n "${TLS_CERT_FILE:-}${RELAY_TLS_CERT_PEM:-}" && -n "${TLS_KEY_FILE:-}${RELAY_TLS_KEY_PEM:-}" ]]; then
       WS_SCHEME="wss"
     fi
     WS_URL="${WS_SCHEME}://${PUBLIC_IP}:${PUBLIC_PORT}"
@@ -723,6 +1056,7 @@ if [[ "$DAEMON_MODE" -eq 1 ]]; then
   echo "  PID             : ${NEW_PID}"
   echo "  Log File        : ${LOG_FILE}"
   echo "  Stop Command    : kill ${NEW_PID}"
+  echo "  Uninstall       : curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/uninstall.sh | sudo bash"
   echo
 else
   exec "$BIN_PATH" "${CMD_ARGS[@]}"

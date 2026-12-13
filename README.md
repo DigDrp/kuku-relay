@@ -82,6 +82,24 @@ curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/dock
 curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/docker-start.sh | bash -s -- --port 17690 --self-hosted --pull
 ```
 
+### Using Docker Compose (`docker-compose.yml`)
+
+```bash
+# Download or use the repository's docker-compose.yml
+curl -fsSL -O https://raw.githubusercontent.com/kukuvm/kuku-relay/main/docker-compose.yml
+
+# Start in Private Self-Hosted Mode (set your own >= 8-char Access Key)
+KUKU_RELAY_KEY="kuku_your_secret_key_here" docker compose up -d
+
+# Pull latest image & recreate / tear down container + state volume
+docker compose pull && docker compose up -d
+docker compose down -v
+```
+
+> **Native TLS & Zero-Downtime Certificate Hot-Reload**: To enable `wss://` directly on `kuku-relay` without a reverse proxy, place your domain certificate & key in a directory (supports `fullchain.pem + privkey.pem`, `cert.pem + key.pem`, `tls.crt + tls.key`, etc.) and uncomment `- ./certs:/certs:ro` + `RELAY_TLS_CERT_DIR: "/certs"` in `docker-compose.yml` (or pass `--tls-cert-dir /etc/letsencrypt/live/<domain>` to `docker-start.sh` / `install.sh`). `kuku-relay` checks for certificate updates every 30s and hot-reloads without dropping active connections!
+>
+> If `docker pull ghcr.io/kukuvm/kuku-relay:latest` fails with `unauthorized` (e.g. stale local GHCR credentials or private package permissions), run `docker logout ghcr.io` or use `scripts/docker-start.sh` above, which automatically falls back to building a runtime image from the SHA-256 verified static release binary.
+
 ---
 
 ## Upgrading (Self-Hosted Manual & Contributed Dual-Signed Auto-Update)
@@ -105,6 +123,48 @@ RELAY_PORT=17690 KUKU_RELAY_KEY=your-saved-key bash scripts/docker-start.sh --up
 
 ---
 
+## Uninstalling
+
+### 1. One-Click Complete Uninstall (systemd / daemon / binary / config / Docker)
+
+```bash
+# Full uninstall: stops and removes systemd service, background daemon, binaries,
+# /etc/kuku-relay, /var/lib/kuku-relay, kuku-relay system user, and Docker container/volume
+curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/uninstall.sh | sudo bash
+
+# Keep configuration & Access Key for a future reinstall (--keep-config)
+curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/uninstall.sh | sudo bash -s -- --keep-config
+
+# Preview planned cleanup without modifying anything (--dry-run); add --purge to remove local Docker images
+curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/uninstall.sh | sudo bash -s -- --dry-run
+
+# Or pass --uninstall directly to install.sh
+curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/install.sh | sudo bash -s -- --uninstall
+```
+
+### 2. Docker / Docker Compose Uninstall
+
+```bash
+# Remove container and volume kuku-relay-state (add --keep-data to preserve volume, --purge-image to remove images)
+curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/docker-start.sh | bash -s -- --uninstall
+
+# Or with Docker Compose / Docker CLI
+docker compose down -v
+# Or: docker rm -f kuku-relay && docker volume rm kuku-relay-state
+```
+
+### 3. Manual Step-by-Step Uninstall (systemd)
+
+```bash
+sudo systemctl disable --now kuku-relay.service
+sudo rm -f /etc/systemd/system/kuku-relay.service
+sudo systemctl daemon-reload
+sudo rm -rf /opt/kuku-relay /usr/local/bin/kuku-relay /usr/local/bin/kuku-relay.prev /etc/kuku-relay /var/lib/kuku-relay
+sudo userdel kuku-relay 2>/dev/null || true
+```
+
+---
+
 ## CLI Options & Environment Variables
 
 | Option / Variable | Description | Default |
@@ -122,6 +182,9 @@ RELAY_PORT=17690 KUKU_RELAY_KEY=your-saved-key bash scripts/docker-start.sh --up
 | `--public-ip` / `RELAY_PUBLIC_IP` | Public IP or domain shown in startup summary | Auto-detected outbound IP |
 | `--pubkey` / `KUKU_RELAY_PUBKEY` | Optional 64-hex Ed25519 public key fingerprint | Unset |
 | `--max-sessions` / `RELAY_MAX_SESSIONS` | Optional concurrent session ceiling (`0` = unlimited) | `0` (Unlimited) |
+| `--tls-cert-dir` / `RELAY_TLS_CERT_DIR` | Optional TLS certificate folder (auto-discovers `fullchain.pem+privkey.pem`, `cert.pem+key.pem`, `tls.crt+tls.key`, etc., with 30s auto hot-reload) | Unset |
+| `--tls-cert` / `RELAY_TLS_CERT` | Optional TLS fullchain PEM path (pair with `--tls-key`; 30s hot-reload) | Unset |
+| `--tls-key` / `RELAY_TLS_KEY` | Optional TLS private key PEM path (pair with `--tls-cert`) | Unset |
 | `--trust-proxy` / `RELAY_TRUST_PROXY` | Honor `X-Forwarded-For` / `X-Real-IP` from local proxy | `false` |
 | `--keygen` | Generate an Ed25519 keypair JSON and exit | — |
 | `--version`, `-V` | Print version and exit | — |
