@@ -2370,7 +2370,7 @@ pub fn spawn_contributed_cloud_workers(state: Arc<RelayState>, listen_port: u16)
                 "binary_version": relay_build_version(),
                 "protocol_version": PROTOCOL_VERSION,
                 "listen_port": listen_port,
-                "arch": std::env::consts::ARCH,
+                "arch": updater::current_relay_arch().unwrap_or(std::env::consts::ARCH),
                 "socket_buf_mb": 8,
                 "udp_relay_enabled": true,
                 "max_parallel_lanes": 8,
