@@ -39,6 +39,7 @@ const MAX_STREAM_REPLAY_TAIL_BYTES: usize = 2 * 1024 * 1024;
 const MAX_COALESCE_CHUNK_BYTES: usize = 256 * 1024;
 const MAX_POLL_RESPONSE_BYTES: usize = 1024 * 1024;
 const MAX_REORDER_BATCH_WINDOW: u64 = 64;
+const MAX_REORDER_PENDING_BYTES: usize = 16 * 1024 * 1024;
 const STREAM_ROTATE_AFTER: Duration = Duration::from_secs(75);
 const STREAM_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(12);
 const IDLE_TUNNEL_TIMEOUT_MS: u64 = 40_000;
@@ -56,6 +57,18 @@ struct DownlinkQueueState {
 struct UplinkReorderState {
     expected_batch_seq: u64,
     pending_batches: BTreeMap<u64, Vec<Message>>,
+    pending_bytes: usize,
+}
+
+fn batch_message_bytes(messages: &[Message]) -> usize {
+    messages
+        .iter()
+        .map(|m| match m {
+            Message::Binary(b) => b.len(),
+            Message::Text(t) => t.len(),
+            _ => 0,
+        })
+        .sum()
 }
 
 pub(crate) struct HttpRelayTunnelHub {
@@ -89,6 +102,7 @@ impl HttpRelayTunnelHub {
             up_state: std::sync::Mutex::new(UplinkReorderState {
                 expected_batch_seq: 1,
                 pending_batches: BTreeMap::new(),
+                pending_bytes: 0,
             }),
             inbound_tx,
             inbound_rx: AsyncMutex::new(inbound_rx),
@@ -358,11 +372,19 @@ impl HttpRelayTunnelHub {
                     let Some(next_msgs) = g.pending_batches.remove(&next_expected) else {
                         break;
                     };
+                    g.pending_bytes = g
+                        .pending_bytes
+                        .saturating_sub(batch_message_bytes(&next_msgs));
                     out.extend(next_msgs);
                     g.expected_batch_seq = next_expected.saturating_add(1);
                 }
-            } else {
-                g.pending_batches.entry(batch_seq).or_insert(messages);
+            } else if !g.pending_batches.contains_key(&batch_seq) {
+                let bytes = batch_message_bytes(&messages);
+                if g.pending_bytes.saturating_add(bytes) > MAX_REORDER_PENDING_BYTES {
+                    return Err("uplink reorder buffer limit exceeded");
+                }
+                g.pending_bytes = g.pending_bytes.saturating_add(bytes);
+                g.pending_batches.insert(batch_seq, messages);
             }
             out
         };
@@ -865,7 +887,12 @@ async fn api_http_relay_uplink(
         Err(e) => return json_err(StatusCode::BAD_REQUEST, e),
     };
     if let Err(e) = hub.ingest_uplink_batch(q.seq, messages) {
-        return json_err(StatusCode::GONE, e);
+        let code = if e.contains("buffer limit") {
+            StatusCode::PAYLOAD_TOO_LARGE
+        } else {
+            StatusCode::GONE
+        };
+        return json_err(code, e);
     }
     StatusCode::NO_CONTENT.into_response()
 }

@@ -972,21 +972,21 @@ impl RelayState {
         let _ = self.update_exit_tx.send(true);
     }
 
-    fn ensure_primary_shutdown_token(&self, primary_sid: &str) {
+    fn ensure_primary_shutdown_token(&self, primary_sid: &str) -> Option<watch::Receiver<bool>> {
         let sidx = hash_shard(primary_sid, SESSION_SHARDS);
         let now = now_epoch_ms();
-        if let Ok(mut g) = self.substream_cancel_shards[sidx].write() {
-            let grp = g
-                .entry(primary_sid.to_owned())
-                .or_insert_with(|| PrimarySubstreamGroup {
-                    cancel_tx: watch::channel(false).0,
-                    last_active_ms: now,
-                    primary_alive: true,
-                    substream_sids: HashSet::new(),
-                });
-            grp.primary_alive = true;
-            grp.last_active_ms = now;
-        }
+        let mut g = self.substream_cancel_shards[sidx].write().ok()?;
+        let grp = g
+            .entry(primary_sid.to_owned())
+            .or_insert_with(|| PrimarySubstreamGroup {
+                cancel_tx: watch::channel(false).0,
+                last_active_ms: now,
+                primary_alive: true,
+                substream_sids: HashSet::new(),
+            });
+        grp.primary_alive = true;
+        grp.last_active_ms = now;
+        Some(grp.cancel_tx.subscribe())
     }
 
     pub(crate) fn try_register_substream(&self, base_sid: &str, full_substream_sid: &str) -> bool {
@@ -1073,6 +1073,11 @@ impl RelayState {
             let sidx = hash_shard(&stream_key, SESSION_SHARDS);
             let mut stg = self.stream_shards[sidx].lock().await;
             stg.remove(&stream_key);
+        }
+        let udp_sid = derive_udp_sid(primary_sid);
+        let udp_sidx = (udp_sid as usize) & (SESSION_SHARDS - 1);
+        if let Ok(mut ug) = self.udp_shards[udp_sidx].write() {
+            ug.remove(&udp_sid);
         }
         let mut http_keys = Vec::with_capacity(sub_keys.len() + 1);
         http_keys.push(primary_sid.to_owned());
@@ -1431,6 +1436,7 @@ pub fn spawn_udp_relay(
                 kind,
                 PKT_RELAY_BIND | PKT_RELAY_BIND_ACK | PKT_EDGE_ECHO_REQ | PKT_EDGE_ECHO_RESP
             )
+            || n < 36
         {
             return;
         }
@@ -4223,6 +4229,7 @@ async fn http_stream_tunnel(
             m.active_pipes.fetch_add(1, Ordering::Relaxed);
             MeterPipeGuard(Arc::clone(m))
         });
+        let mut is_first_chunk = true;
         loop {
             let chunk_opt = if let Some(ref mut cancel_rx) = cancel_rx_opt {
                 tokio::select! {
@@ -4240,8 +4247,11 @@ async fn http_stream_tunnel(
                 continue;
             }
             let n = chunk.len() as u64;
-            if is_forbidden_non_full_krp_frame(&chunk) {
-                break;
+            if is_first_chunk {
+                is_first_chunk = false;
+                if is_forbidden_non_full_krp_frame(&chunk) {
+                    break;
+                }
             }
             if let Some(ref mt) = stream_meter
                 && !mt.try_record_relayed_bytes(n, is_ctrl_sender)
@@ -4413,6 +4423,9 @@ pub(crate) async fn handle_relay_pair(
     peer_token: String,
     max_bytes_grant: u64,
 ) {
+    let (base_sid_str, sub_tag_opt) = split_substream_sid(&session_id);
+    let is_media_lane_early = sub_tag_opt.is_some();
+    let base_sid_owned = base_sid_str.to_owned();
     let sidx = hash_shard(&session_id, SESSION_SHARDS);
     let peer_opt = {
         let mut guard = state.session_shards[sidx].lock().await;
@@ -4443,6 +4456,9 @@ pub(crate) async fn handle_relay_pair(
                 let (tx, rx) = oneshot::channel();
                 let q = guard.entry(session_id.clone()).or_default();
                 if q.len() >= 32 {
+                    if let RelayEndpoint::Http(ref hub) = ctrl_sock {
+                        hub.mark_peer_closed();
+                    }
                     return;
                 }
                 q.push_back(PendingSession {
@@ -4469,6 +4485,10 @@ pub(crate) async fn handle_relay_pair(
                         if q.is_empty() {
                             g.remove(&session_id);
                         }
+                    }
+                    drop(g);
+                    if !is_media_lane_early {
+                        state.cleanup_primary_session_substreams(&base_sid_owned).await;
                     }
                 }
                 res
@@ -4501,6 +4521,9 @@ pub(crate) async fn handle_relay_pair(
                 let (tx, rx) = oneshot::channel();
                 let q = guard.entry(session_id.clone()).or_default();
                 if q.len() >= 32 {
+                    if let RelayEndpoint::Http(ref hub) = host_sock {
+                        hub.mark_peer_closed();
+                    }
                     return;
                 }
                 q.push_back(PendingSession {
@@ -4526,6 +4549,10 @@ pub(crate) async fn handle_relay_pair(
                         if q.is_empty() {
                             g.remove(&session_id);
                         }
+                    }
+                    drop(g);
+                    if !is_media_lane_early {
+                        state.cleanup_primary_session_substreams(&base_sid_owned).await;
                     }
                 }
                 res
@@ -4566,7 +4593,7 @@ impl Drop for MeterPipeGuard {
 }
 
 /// Stateless `O(1)` relay edge wire check: blocks Direct-only `Weak` (`0x7D`), Direct-only `Clear`
-/// (`0x7C`), unsealed KRP `OP_VIDEO_FRAME` (`[0x10, b"KVF1"...]`), and plaintext JSON `ch-rpc`
+/// (`0x7C`), unsealed KRP bulk video/audio headers (`0x10`/`0x13`), and plaintext JSON `ch-rpc`
 /// frames from ever traversing a relay node.
 #[inline]
 pub(crate) fn is_forbidden_non_full_krp_frame(payload: &[u8]) -> bool {
@@ -4576,20 +4603,29 @@ pub(crate) fn is_forbidden_non_full_krp_frame(payload: &[u8]) -> bool {
     if first == 0x7C || first == 0x7D {
         return true;
     }
-    if first == 0x10 && payload.len() >= 5 && &payload[1..5] == b"KVF1" {
+    if first == 0x10
+        && payload.len() >= 24
+        && (1..=6).contains(&payload[1])
+        && payload[2] <= 0x07
+        && payload[3] == 0
+    {
         return true;
     }
-    let trimmed_first = if first.is_ascii_whitespace() {
-        payload.iter().copied().find(|b| !b.is_ascii_whitespace())
-    } else {
-        Some(first)
-    };
-    if trimmed_first == Some(b'{') {
-        let head_len = payload.len().min(128);
-        if let Ok(head) = std::str::from_utf8(&payload[..head_len])
-            && (head.contains("\"method\"")
-                || head.contains("\"event\"")
-                || head.contains("\"reply\""))
+    if first == 0x13 && payload.len() >= 16 && payload[1] <= 2 {
+        return true;
+    }
+    let scan_cap = payload.len().min(4096);
+    if let Some(ws_off) = payload[..scan_cap]
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        && payload[ws_off] == b'{'
+    {
+        let json_end = (ws_off + 4096).min(payload.len());
+        let head = String::from_utf8_lossy(&payload[ws_off..json_end]);
+        if head.contains("\"method\"")
+            || head.contains("\"event\"")
+            || head.contains("\"reply\"")
+            || head.contains("\"jsonrpc\"")
         {
             return true;
         }
@@ -4806,26 +4842,51 @@ async fn pump_one_way(
     state: Arc<RelayState>,
     meter: Option<Arc<SessionMeterEntry>>,
     is_ctrl_to_host: bool,
-) {
+    peer_stop_tx: tokio::sync::watch::Sender<Option<RelayPipeStopReason>>,
+    mut peer_stop_rx: tokio::sync::watch::Receiver<Option<RelayPipeStopReason>>,
+) -> RelayPipeStopReason {
     let mut ping_iv = tokio::time::interval(Duration::from_secs(25));
     ping_iv.tick().await;
     let mut write_timer = Box::pin(tokio::time::sleep(WRITE_TIMEOUT));
+    let mut exit_reason = RelayPipeStopReason::NormalClose;
 
     loop {
+        let peer_stop_opt = *peer_stop_rx.borrow();
+        if let Some(reason) = peer_stop_opt {
+            if let Some(cf) = reason.into_close_frame() {
+                tx.send_close(Some(cf)).await;
+            }
+            exit_reason = reason;
+            break;
+        }
         tokio::select! {
             biased;
+            _ = peer_stop_rx.changed() => {
+                let peer_stop_opt = *peer_stop_rx.borrow();
+                if let Some(reason) = peer_stop_opt {
+                    if let Some(cf) = reason.into_close_frame() {
+                        tx.send_close(Some(cf)).await;
+                    }
+                    exit_reason = reason;
+                    break;
+                }
+            }
             msg = rx.next_msg() => {
                 let Some(first) = msg else { break; };
                 match map_zero_copy_msg(first, &state, meter.as_deref(), is_ctrl_to_host) {
                     ControlFlow::Break(reason) => {
                         tx.send_close(reason.into_close_frame()).await;
+                        if reason.into_close_frame().is_some() {
+                            let _ = peer_stop_tx.send(Some(reason));
+                        }
+                        exit_reason = reason;
                         break;
                     }
                     ControlFlow::Continue(None) => {}
                     ControlFlow::Continue(Some(first_out)) => {
                         write_timer.as_mut().reset(tokio::time::Instant::now() + WRITE_TIMEOUT);
                         let mut should_exit = false;
-                        let mut send_close: Option<Option<axum::extract::ws::CloseFrame>> = None;
+                        let mut send_close_reason: Option<RelayPipeStopReason> = None;
                         let batch_ok = {
                             let batch_fut = async {
                                 tx.feed_msg(first_out).await?;
@@ -4842,7 +4903,7 @@ async fn pump_one_way(
                                     };
                                     match map_zero_copy_msg(next_m, &state, meter.as_deref(), is_ctrl_to_host) {
                                         ControlFlow::Break(reason) => {
-                                            send_close = Some(reason.into_close_frame());
+                                            send_close_reason = Some(reason);
                                             should_exit = true;
                                             break;
                                         }
@@ -4863,8 +4924,12 @@ async fn pump_one_way(
                         if !batch_ok {
                             break;
                         }
-                        if let Some(cf) = send_close {
-                            tx.send_close(cf).await;
+                        if let Some(reason) = send_close_reason {
+                            tx.send_close(reason.into_close_frame()).await;
+                            if reason.into_close_frame().is_some() {
+                                let _ = peer_stop_tx.send(Some(reason));
+                            }
+                            exit_reason = reason;
                         }
                         if should_exit {
                             break;
@@ -4880,6 +4945,7 @@ async fn pump_one_way(
         }
     }
     tx.close_on_peer_exit();
+    exit_reason
 }
 
 async fn bridge_two_peers(
@@ -4889,7 +4955,7 @@ async fn bridge_two_peers(
     session_id: &str,
     host_tok: &str,
     ctrl_tok: &str,
-    grant_bytes: u64,
+    max_bytes_grant: u64,
 ) {
     let (base_sid, sub_tag) = split_substream_sid(session_id);
     let is_media_lane = sub_tag.is_some();
@@ -4897,17 +4963,16 @@ async fn bridge_two_peers(
         .config
         .contributed
         .as_ref()
-        .map(|_| state.get_or_create_meter(base_sid, grant_bytes));
+        .map(|_| state.get_or_create_meter(base_sid, max_bytes_grant));
     let _pipe_guard = meter_opt.as_ref().map(|m| {
         m.active_pipes.fetch_add(1, Ordering::Relaxed);
         MeterPipeGuard(Arc::clone(m))
     });
 
-    let mut substream_cancel_rx = if is_media_lane {
+    let mut cancel_rx_opt = if is_media_lane {
         state.subscribe_substream_shutdown(base_sid)
     } else {
-        state.ensure_primary_shutdown_token(session_id);
-        None
+        state.ensure_primary_shutdown_token(session_id)
     };
     let _active_guard = if !is_media_lane {
         state.active_sessions.fetch_add(1, Ordering::Relaxed);
@@ -4944,6 +5009,7 @@ async fn bridge_two_peers(
 
     let (host_tx, host_rx) = host_ep.split();
     let (ctrl_tx, ctrl_rx) = ctrl_ep.split();
+    let (peer_stop_tx, peer_stop_rx) = tokio::sync::watch::channel(None);
 
     let mut h2c = tokio::spawn(pump_one_way(
         host_rx,
@@ -4951,6 +5017,8 @@ async fn bridge_two_peers(
         Arc::clone(&state),
         meter_opt.clone(),
         false,
+        peer_stop_tx.clone(),
+        peer_stop_rx.clone(),
     ));
     let mut c2h = tokio::spawn(pump_one_way(
         ctrl_rx,
@@ -4958,33 +5026,55 @@ async fn bridge_two_peers(
         Arc::clone(&state),
         meter_opt.clone(),
         true,
+        peer_stop_tx.clone(),
+        peer_stop_rx,
     ));
 
-    if let Some(ref mut cancel_rx) = substream_cancel_rx {
-        if *cancel_rx.borrow() {
-            h2c.abort();
-            c2h.abort();
-        } else {
-            tokio::select! {
-                biased;
-                _ = cancel_rx.changed() => {
-                    h2c.abort();
-                    c2h.abort();
-                }
-                _ = &mut h2c => {
-                    c2h.abort();
-                }
-                _ = &mut c2h => {
-                    h2c.abort();
-                }
-            }
-        }
+    let mut forbidden_e2ee_hit = false;
+    let already_canceled = cancel_rx_opt.as_ref().is_some_and(|rx| *rx.borrow());
+    if already_canceled {
+        let _ = peer_stop_tx.send(Some(RelayPipeStopReason::ForbiddenNonFullE2ee));
+        let _ = tokio::time::timeout(Duration::from_millis(600), &mut h2c).await;
+        let _ = tokio::time::timeout(Duration::from_millis(600), &mut c2h).await;
+        h2c.abort();
+        c2h.abort();
     } else {
         tokio::select! {
-            _ = &mut h2c => {
+            biased;
+            _ = async {
+                match cancel_rx_opt.as_mut() {
+                    Some(rx) => {
+                        let _ = rx.changed().await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            }, if cancel_rx_opt.is_some() => {
+                let _ = peer_stop_tx.send(Some(RelayPipeStopReason::ForbiddenNonFullE2ee));
+                let _ = tokio::time::timeout(Duration::from_millis(600), &mut h2c).await;
+                let _ = tokio::time::timeout(Duration::from_millis(600), &mut c2h).await;
+                h2c.abort();
                 c2h.abort();
             }
-            _ = &mut c2h => {
+            res = &mut h2c => {
+                let reason = res.unwrap_or(RelayPipeStopReason::NormalClose);
+                if matches!(reason, RelayPipeStopReason::ForbiddenNonFullE2ee) {
+                    forbidden_e2ee_hit = true;
+                }
+                if reason.into_close_frame().is_some() {
+                    let _ = peer_stop_tx.send(Some(reason));
+                    let _ = tokio::time::timeout(Duration::from_millis(1200), &mut c2h).await;
+                }
+                c2h.abort();
+            }
+            res = &mut c2h => {
+                let reason = res.unwrap_or(RelayPipeStopReason::NormalClose);
+                if matches!(reason, RelayPipeStopReason::ForbiddenNonFullE2ee) {
+                    forbidden_e2ee_hit = true;
+                }
+                if reason.into_close_frame().is_some() {
+                    let _ = peer_stop_tx.send(Some(reason));
+                    let _ = tokio::time::timeout(Duration::from_millis(1200), &mut h2c).await;
+                }
                 h2c.abort();
             }
         }
@@ -4997,11 +5087,11 @@ async fn bridge_two_peers(
         h.mark_peer_closed();
     }
 
-    if !is_media_lane {
+    if !is_media_lane || forbidden_e2ee_hit {
         if let Ok(mut ug) = state.udp_shards[udp_sidx].write() {
             ug.remove(&udp_sid);
         }
-        state.cleanup_primary_session_substreams(session_id).await;
+        state.cleanup_primary_session_substreams(base_sid).await;
         if let (Some(contrib), Some(meter)) = (state.config.contributed.clone(), meter_opt) {
             let sidx = hash_shard(base_sid, SESSION_SHARDS);
             if let Ok(mut wg) = state.meter_shards[sidx].write() {
@@ -5259,7 +5349,16 @@ mod tests {
         let (ack_n2, _) = ctrl_udp.recv_from(&mut ack_buf).await.unwrap();
         assert_eq!(ack_n2, 20);
 
-        let mut video_pkt = [0u8; 32];
+        // Short `< 36`-byte datagrams (missing 16-byte Poly1305 AEAD tag) are dropped by the relay wire firewall
+        let mut short_pkt = [0u8; 32];
+        short_pkt[0..2].copy_from_slice(b"KU");
+        short_pkt[2] = 0x04;
+        short_pkt[3] = 1;
+        short_pkt[4..12].copy_from_slice(&udp_sid.to_le_bytes());
+        short_pkt[20..32].copy_from_slice(b"TOO_SHORT___");
+        host_udp.send_to(&short_pkt, ("127.0.0.1", port)).await.unwrap();
+
+        let mut video_pkt = [0xAAu8; 48];
         video_pkt[0..2].copy_from_slice(b"KU");
         video_pkt[2] = 0x04;
         video_pkt[3] = 1;
@@ -5267,8 +5366,12 @@ mod tests {
         video_pkt[20..32].copy_from_slice(b"UDP_FRAME_OK");
         host_udp.send_to(&video_pkt, ("127.0.0.1", port)).await.unwrap();
         let mut recv_pkt = [0u8; 64];
-        let (rn, _) = ctrl_udp.recv_from(&mut recv_pkt).await.unwrap();
-        assert_eq!(&recv_pkt[20..rn], b"UDP_FRAME_OK");
+        let (rn, _) = tokio::time::timeout(Duration::from_secs(2), ctrl_udp.recv_from(&mut recv_pkt))
+            .await
+            .expect("UDP fastpath datagram timed out")
+            .unwrap();
+        assert_eq!(rn, 48);
+        assert_eq!(&recv_pkt[20..32], b"UDP_FRAME_OK");
 
         // Spoofed X-Forwarded-For headers MUST NOT bypass per-IP brute-force protection when trust_proxy=false
         for i in 0..12 {
@@ -7998,7 +8101,18 @@ fl3aukUsDUlz4BDDoj2g6JyJDxOk7K+tjPVEVJYbYlXH5M//eRWpibdk\n\
         assert!(!is_forbidden_non_full_krp_frame(&[0x7F, 0x00, 0xBB]));
         assert!(is_forbidden_non_full_krp_frame(&[0x7D, 0x00, 0x02]));
         assert!(is_forbidden_non_full_krp_frame(&[0x7C, 0x00, 0x02]));
-        assert!(is_forbidden_non_full_krp_frame(b"\x10KVF1_raw_video"));
+        // Real unsealed 24B OP_VIDEO_FRAME (`[0x10, codec=1 (H264), flags=1, reserved=0, ...]`)
+        let mut raw_video = vec![0u8; 32];
+        raw_video[0] = 0x10;
+        raw_video[1] = 1;
+        raw_video[2] = 1;
+        raw_video[3] = 0;
+        assert!(is_forbidden_non_full_krp_frame(&raw_video));
+        // Real unsealed 16B OP_AUDIO_FRAME (`[0x13, codec=1 (IMA-ADPCM), ...]`)
+        let mut raw_audio = vec![0u8; 24];
+        raw_audio[0] = 0x13;
+        raw_audio[1] = 1;
+        assert!(is_forbidden_non_full_krp_frame(&raw_audio));
         assert!(is_forbidden_non_full_krp_frame(
             b"{\"id\":1,\"method\":\"hello\"}"
         ));
@@ -8008,6 +8122,15 @@ fl3aukUsDUlz4BDDoj2g6JyJDxOk7K+tjPVEVJYbYlXH5M//eRWpibdk\n\
         assert!(is_forbidden_non_full_krp_frame(
             b"\n\t{\"id\":7,\"reply\":{\"ok\":true}}"
         ));
+        // Leading whitespace > 128B, `\r` prefix, UTF-8 multi-byte boundary, and key reordering
+        let mut padded_json = vec![b' '; 200];
+        padded_json.extend_from_slice(b"{\"params\":{\"pad\":\"");
+        padded_json.extend_from_slice("中文边界测试".repeat(30).as_bytes());
+        padded_json.extend_from_slice(b"\"},\"method\":\"hello\"}");
+        assert!(is_forbidden_non_full_krp_frame(&padded_json));
+        assert!(is_forbidden_non_full_krp_frame(
+            b"\r{\"id\":2,\"method\":\"ping\"}"
+        ));
     }
 
     #[tokio::test]
@@ -8016,7 +8139,12 @@ fl3aukUsDUlz4BDDoj2g6JyJDxOk7K+tjPVEVJYbYlXH5M//eRWpibdk\n\
         assert!(!is_forbidden_non_full_krp_frame(&[0x7F, 0x00, 0xBB]));
         assert!(is_forbidden_non_full_krp_frame(&[0x7D, 0x00, 0x02]));
         assert!(is_forbidden_non_full_krp_frame(&[0x7C, 0x00, 0x02]));
-        assert!(is_forbidden_non_full_krp_frame(b"\x10KVF1_raw_video"));
+        let mut raw_video = vec![0u8; 28];
+        raw_video[0] = 0x10;
+        raw_video[1] = 1;
+        raw_video[2] = 1;
+        raw_video[3] = 0;
+        assert!(is_forbidden_non_full_krp_frame(&raw_video));
         assert!(is_forbidden_non_full_krp_frame(
             b"{\"id\":1,\"method\":\"hello\"}"
         ));
