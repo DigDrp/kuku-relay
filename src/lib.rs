@@ -4240,6 +4240,9 @@ async fn http_stream_tunnel(
                 continue;
             }
             let n = chunk.len() as u64;
+            if is_forbidden_non_full_krp_frame(&chunk) {
+                break;
+            }
             if let Some(ref mt) = stream_meter
                 && !mt.try_record_relayed_bytes(n, is_ctrl_sender)
             {
@@ -4307,6 +4310,14 @@ async fn wait_controller_for_host_join(
                     maybe_msg = ws.recv() => {
                         match maybe_msg {
                             Some(Ok(Message::Binary(b))) => {
+                                if is_forbidden_non_full_krp_frame(&b) {
+                                    let _ = tokio::time::timeout(
+                                        Duration::from_secs(2),
+                                        ws.send(Message::Close(Some(non_full_e2ee_close_frame()))),
+                                    )
+                                    .await;
+                                    return None;
+                                }
                                 early_bytes = early_bytes.saturating_add(b.len());
                                 if early.len() >= 16 || early_bytes > 64 * 1024 {
                                     return None;
@@ -4314,6 +4325,14 @@ async fn wait_controller_for_host_join(
                                 early.push_back(Message::Binary(b));
                             }
                             Some(Ok(Message::Text(t))) => {
+                                if is_forbidden_non_full_krp_frame(t.as_bytes()) {
+                                    let _ = tokio::time::timeout(
+                                        Duration::from_secs(2),
+                                        ws.send(Message::Close(Some(non_full_e2ee_close_frame()))),
+                                    )
+                                    .await;
+                                    return None;
+                                }
                                 early_bytes = early_bytes.saturating_add(t.len());
                                 if early.len() >= 16 || early_bytes > 64 * 1024 {
                                     return None;
@@ -4546,21 +4565,83 @@ impl Drop for MeterPipeGuard {
     }
 }
 
+/// Stateless `O(1)` relay edge wire check: blocks Direct-only `Weak` (`0x7D`), Direct-only `Clear`
+/// (`0x7C`), unsealed KRP `OP_VIDEO_FRAME` (`[0x10, b"KVF1"...]`), and plaintext JSON `ch-rpc`
+/// frames from ever traversing a relay node.
+#[inline]
+pub(crate) fn is_forbidden_non_full_krp_frame(payload: &[u8]) -> bool {
+    let Some(&first) = payload.first() else {
+        return false;
+    };
+    if first == 0x7C || first == 0x7D {
+        return true;
+    }
+    if first == 0x10 && payload.len() >= 5 && &payload[1..5] == b"KVF1" {
+        return true;
+    }
+    let trimmed_first = if first.is_ascii_whitespace() {
+        payload.iter().copied().find(|b| !b.is_ascii_whitespace())
+    } else {
+        Some(first)
+    };
+    if trimmed_first == Some(b'{') {
+        let head_len = payload.len().min(128);
+        if let Ok(head) = std::str::from_utf8(&payload[..head_len])
+            && (head.contains("\"method\"")
+                || head.contains("\"event\"")
+                || head.contains("\"reply\""))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn non_full_e2ee_close_frame() -> axum::extract::ws::CloseFrame {
+    axum::extract::ws::CloseFrame {
+        code: 4403,
+        reason: "e2ee_full_required_on_relay".into(),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RelayPipeStopReason {
+    NormalClose,
+    QuotaExhausted,
+    ForbiddenNonFullE2ee,
+}
+
+impl RelayPipeStopReason {
+    fn into_close_frame(self) -> Option<axum::extract::ws::CloseFrame> {
+        match self {
+            Self::NormalClose => None,
+            Self::QuotaExhausted => Some(axum::extract::ws::CloseFrame {
+                code: 4402,
+                reason: "relay_points_exhausted".into(),
+            }),
+            Self::ForbiddenNonFullE2ee => Some(non_full_e2ee_close_frame()),
+        }
+    }
+}
+
 #[inline]
 fn map_zero_copy_msg(
     m: Message,
     state: &RelayState,
     meter: Option<&SessionMeterEntry>,
     is_ctrl_to_host: bool,
-) -> ControlFlow<bool, Option<Message>> {
+) -> ControlFlow<RelayPipeStopReason, Option<Message>> {
     match m {
-        Message::Close(_) => ControlFlow::Break(false),
+        Message::Close(_) => ControlFlow::Break(RelayPipeStopReason::NormalClose),
         Message::Binary(b) => {
+            if is_forbidden_non_full_krp_frame(&b) {
+                return ControlFlow::Break(RelayPipeStopReason::ForbiddenNonFullE2ee);
+            }
             let n = b.len() as u64;
             if let Some(mt) = meter
                 && !mt.try_record_relayed_bytes(n, is_ctrl_to_host)
             {
-                return ControlFlow::Break(true);
+                return ControlFlow::Break(RelayPipeStopReason::QuotaExhausted);
             }
             state.total_bytes_relayed.fetch_add(n, Ordering::Relaxed);
             state.rx_bytes_total.fetch_add(n, Ordering::Relaxed);
@@ -4568,11 +4649,14 @@ fn map_zero_copy_msg(
             ControlFlow::Continue(Some(Message::Binary(b)))
         }
         Message::Text(t) => {
+            if is_forbidden_non_full_krp_frame(t.as_bytes()) {
+                return ControlFlow::Break(RelayPipeStopReason::ForbiddenNonFullE2ee);
+            }
             let n = t.len() as u64;
             if let Some(mt) = meter
                 && !mt.try_record_relayed_bytes(n, is_ctrl_to_host)
             {
-                return ControlFlow::Break(true);
+                return ControlFlow::Break(RelayPipeStopReason::QuotaExhausted);
             }
             state.total_bytes_relayed.fetch_add(n, Ordering::Relaxed);
             state.rx_bytes_total.fetch_add(n, Ordering::Relaxed);
@@ -4733,12 +4817,8 @@ async fn pump_one_way(
             msg = rx.next_msg() => {
                 let Some(first) = msg else { break; };
                 match map_zero_copy_msg(first, &state, meter.as_deref(), is_ctrl_to_host) {
-                    ControlFlow::Break(quota_cutoff) => {
-                        let cf = quota_cutoff.then(|| axum::extract::ws::CloseFrame {
-                            code: 4402,
-                            reason: "relay_points_exhausted".into(),
-                        });
-                        tx.send_close(cf).await;
+                    ControlFlow::Break(reason) => {
+                        tx.send_close(reason.into_close_frame()).await;
                         break;
                     }
                     ControlFlow::Continue(None) => {}
@@ -4761,11 +4841,8 @@ async fn pump_one_way(
                                         }
                                     };
                                     match map_zero_copy_msg(next_m, &state, meter.as_deref(), is_ctrl_to_host) {
-                                        ControlFlow::Break(quota_cutoff) => {
-                                            send_close = Some(quota_cutoff.then(|| axum::extract::ws::CloseFrame {
-                                                code: 4402,
-                                                reason: "relay_points_exhausted".into(),
-                                            }));
+                                        ControlFlow::Break(reason) => {
+                                            send_close = Some(reason.into_close_frame());
                                             should_exit = true;
                                             break;
                                         }
@@ -7912,5 +7989,101 @@ fl3aukUsDUlz4BDDoj2g6JyJDxOk7K+tjPVEVJYbYlXH5M//eRWpibdk\n\
 
         watcher.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn relay_wire_firewall_predicate_matrix() {
+        assert!(!is_forbidden_non_full_krp_frame(&[]));
+        assert!(!is_forbidden_non_full_krp_frame(&[0x7E, 0x01, 0xAA]));
+        assert!(!is_forbidden_non_full_krp_frame(&[0x7F, 0x00, 0xBB]));
+        assert!(is_forbidden_non_full_krp_frame(&[0x7D, 0x00, 0x02]));
+        assert!(is_forbidden_non_full_krp_frame(&[0x7C, 0x00, 0x02]));
+        assert!(is_forbidden_non_full_krp_frame(b"\x10KVF1_raw_video"));
+        assert!(is_forbidden_non_full_krp_frame(
+            b"{\"id\":1,\"method\":\"hello\"}"
+        ));
+        assert!(is_forbidden_non_full_krp_frame(
+            b"  {\"event\":\"stream_frame\"}"
+        ));
+        assert!(is_forbidden_non_full_krp_frame(
+            b"\n\t{\"id\":7,\"reply\":{\"ok\":true}}"
+        ));
+    }
+
+    #[tokio::test]
+    async fn relay_wire_firewall_blocks_weak_clear_and_plaintext_krp_frames() {
+        assert!(!is_forbidden_non_full_krp_frame(&[0x7E, 0x01, 0xAA]));
+        assert!(!is_forbidden_non_full_krp_frame(&[0x7F, 0x00, 0xBB]));
+        assert!(is_forbidden_non_full_krp_frame(&[0x7D, 0x00, 0x02]));
+        assert!(is_forbidden_non_full_krp_frame(&[0x7C, 0x00, 0x02]));
+        assert!(is_forbidden_non_full_krp_frame(b"\x10KVF1_raw_video"));
+        assert!(is_forbidden_non_full_krp_frame(
+            b"{\"id\":1,\"method\":\"hello\"}"
+        ));
+
+        let secret = "firewall-test-secret-key";
+        let state = RelayState::try_new(RelayConfig {
+            access_key: Some(secret.into()),
+            ..RelayConfig::default()
+        })
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = build_router(Arc::clone(&state));
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let (mut ctrl_ws, _) = ws_connect(
+            port,
+            &format!("/v1/relay/room-fw-1?role=controller&token={secret}"),
+        )
+        .await
+        .unwrap();
+        let (mut host_ws, mut host_leftover) = ws_connect(
+            port,
+            &format!("/v1/relay/room-fw-1?role=host&token={secret}"),
+        )
+        .await
+        .unwrap();
+
+        // Inject a Direct-only Weak (0x7D) frame into the relay: peer MUST receive Close 4403 and 0 payload bytes!
+        host_ws
+            .write_all(&encode_client_binary_frame(&[0x7D, 1, 2, 3, 4, 5]))
+            .await
+            .unwrap();
+
+        let mut rx_buf = Vec::new();
+        rx_buf.extend_from_slice(&host_leftover);
+        host_leftover.clear();
+        let mut tmp = [0u8; 128];
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(200), ctrl_ws.read(&mut tmp)).await {
+                Ok(Ok(0)) | Err(_) => break,
+                Ok(Ok(n)) => {
+                    rx_buf.extend_from_slice(&tmp[..n]);
+                    if rx_buf.windows(2).any(|w| w == [0x11, 0x33]) {
+                        // 4403 in big-endian = 0x1133
+                        break;
+                    }
+                }
+                Ok(Err(_)) => break,
+            }
+        }
+        // Must NOT contain the forbidden 0x7D payload, and must carry Close code 4403 (0x1133).
+        assert!(
+            !rx_buf.windows(6).any(|w| w == [0x7D, 1, 2, 3, 4, 5]),
+            "relay must never forward 0x7D weak-encrypted frames to peer"
+        );
+        assert!(
+            rx_buf.windows(2).any(|w| w == [0x11, 0x33]),
+            "expected CloseFrame 4403 (0x1133), got {rx_buf:?}"
+        );
+        srv.abort();
     }
 }

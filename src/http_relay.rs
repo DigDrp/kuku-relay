@@ -414,8 +414,20 @@ pub(crate) fn decode_uplink_frames(raw: &[u8]) -> Result<Vec<Message>, &'static 
         pos += len;
         match kind {
             KIND_KEEPALIVE => {}
-            KIND_BINARY | 0x10..=0x7F => out.push(Message::Binary(Bytes::copy_from_slice(slice))),
+            KIND_BINARY | 0x10..=0x7F => {
+                if crate::is_forbidden_non_full_krp_frame(slice) {
+                    return Err(
+                        "e2ee_full_required_on_relay: weak or unencrypted KRP frame forbidden on relay",
+                    );
+                }
+                out.push(Message::Binary(Bytes::copy_from_slice(slice)));
+            }
             KIND_TEXT => {
+                if crate::is_forbidden_non_full_krp_frame(slice) {
+                    return Err(
+                        "e2ee_full_required_on_relay: plaintext KRP RPC forbidden on relay",
+                    );
+                }
                 let s = std::str::from_utf8(slice).map_err(|_| "invalid UTF-8 in text frame")?;
                 out.push(Message::Text(s.to_owned().into()));
             }
@@ -846,6 +858,10 @@ async fn api_http_relay_uplink(
     }
     let messages = match decode_uplink_frames(&body) {
         Ok(m) => m,
+        Err(e) if e.starts_with("e2ee_full_required_on_relay") => {
+            hub.mark_peer_closed();
+            return json_err(StatusCode::FORBIDDEN, e);
+        }
         Err(e) => return json_err(StatusCode::BAD_REQUEST, e),
     };
     if let Err(e) = hub.ingest_uplink_batch(q.seq, messages) {
