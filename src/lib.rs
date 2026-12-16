@@ -3624,6 +3624,7 @@ async fn handle_self_hosted_signal_ws(
     let (mut ws_tx, mut ws_rx) = socket.split();
     let (out_tx, mut out_rx) = mpsc::channel::<SelfHostedSignalEnvelope>(32);
     let mut registered_device_id: Option<String> = None;
+    let mut last_registration: Option<PeerAnnounceRequest> = None;
     let mut ping_iv = tokio::time::interval(Duration::from_secs(20));
     ping_iv.tick().await;
     let mut last_client_activity = Instant::now();
@@ -3632,7 +3633,7 @@ async fn handle_self_hosted_signal_ws(
 
     loop {
         let idle_limit = if registered_device_id.is_some() {
-            Duration::from_secs(65)
+            Duration::from_millis(PEER_TTL_MS)
         } else {
             Duration::from_secs(15)
         };
@@ -3676,6 +3677,7 @@ async fn handle_self_hosted_signal_ws(
                         match env {
                             SelfHostedSignalEnvelope::RegisterHost { registration } => {
                                 let dev_id = registration.device_id.trim().to_owned();
+                                let reg_snapshot = registration.clone();
                                 match upsert_self_hosted_peer(&state, registration, &observed_ip).await {
                                     Ok(peer_code) => {
                                         if let Some(ref prev_dev) = registered_device_id
@@ -3695,6 +3697,7 @@ async fn handle_self_hosted_signal_ws(
                                             );
                                         }
                                         registered_device_id = Some(dev_id);
+                                        last_registration = Some(reg_snapshot);
                                         let _ = out_tx.try_send(SelfHostedSignalEnvelope::Registered {
                                             peer_code,
                                             observed_ip: observed_ip.clone(),
@@ -3718,21 +3721,95 @@ async fn handle_self_hosted_signal_ws(
                             } => {
                                 let target_dev = registered_device_id
                                     .as_deref()
-                                    .unwrap_or_else(|| device_id.trim());
-                                let _ = refresh_self_hosted_peer_heartbeat(
+                                    .unwrap_or_else(|| device_id.trim())
+                                    .to_owned();
+                                let refreshed = refresh_self_hosted_peer_heartbeat(
                                     &state,
-                                    target_dev,
-                                    lan_addrs,
-                                    wan_addrs,
-                                    targets,
-                                    ext,
+                                    &target_dev,
+                                    lan_addrs.clone(),
+                                    wan_addrs.clone(),
+                                    targets.clone(),
+                                    ext.clone(),
                                     &observed_ip,
                                 )
                                 .await;
-                                let _ = out_tx.try_send(SelfHostedSignalEnvelope::HeartbeatAck {
-                                    server_time_ms: now_epoch_ms(),
-                                    observed_ip: observed_ip.clone(),
-                                });
+                                if refreshed {
+                                    if let Some(ref mut reg) = last_registration {
+                                        if !lan_addrs.is_empty() {
+                                            reg.lan_addrs = lan_addrs;
+                                        }
+                                        if !wan_addrs.is_empty() {
+                                            reg.wan_addrs = wan_addrs;
+                                        }
+                                        if let Some(t) = targets {
+                                            reg.targets = t;
+                                        }
+                                        if !ext.is_empty() {
+                                            reg.ext = ext;
+                                        }
+                                    }
+                                    let _ = out_tx.try_send(SelfHostedSignalEnvelope::HeartbeatAck {
+                                        server_time_ms: now_epoch_ms(),
+                                        observed_ip: observed_ip.clone(),
+                                    });
+                                } else if registered_device_id.as_deref() == Some(target_dev.as_str())
+                                    && let Some(mut reg_snapshot) = last_registration.clone()
+                                {
+                                    if !lan_addrs.is_empty() {
+                                        reg_snapshot.lan_addrs = lan_addrs;
+                                    }
+                                    if !wan_addrs.is_empty() {
+                                        reg_snapshot.wan_addrs = wan_addrs;
+                                    }
+                                    if let Some(t) = targets {
+                                        reg_snapshot.targets = t;
+                                    }
+                                    if !ext.is_empty() {
+                                        reg_snapshot.ext = ext;
+                                    }
+                                    match upsert_self_hosted_peer(&state, reg_snapshot.clone(), &observed_ip).await {
+                                        Ok(_) => {
+                                            last_registration = Some(reg_snapshot);
+                                            if let Ok(mut sg) = state.signal_shards[hash_shard(&target_dev, PEER_SHARDS)].write() {
+                                                sg.entry(target_dev.clone()).or_insert(LiveSignalHost {
+                                                    conn_id,
+                                                    tx: out_tx.clone(),
+                                                });
+                                            }
+                                            let _ = out_tx.try_send(SelfHostedSignalEnvelope::HeartbeatAck {
+                                                server_time_ms: now_epoch_ms(),
+                                                observed_ip: observed_ip.clone(),
+                                            });
+                                        }
+                                        Err((_, msg)) => {
+                                            let err_env = SelfHostedSignalEnvelope::Error {
+                                                code: "peer_re_register_failed".to_owned(),
+                                                message: msg.to_owned(),
+                                            };
+                                            if let Ok(err_txt) = serde_json::to_string(&err_env) {
+                                                let _ = tokio::time::timeout(
+                                                    WRITE_TIMEOUT,
+                                                    ws_tx.send(Message::Text(err_txt.into())),
+                                                )
+                                                .await;
+                                            }
+                                            break;
+                                        }
+                                    }
+                                } else {
+                                    let err_env = SelfHostedSignalEnvelope::Error {
+                                        code: "peer_not_registered".to_owned(),
+                                        message: "peer is not registered; send register_host before heartbeat".to_owned(),
+                                    };
+                                    if let Ok(err_txt) = serde_json::to_string(&err_env) {
+                                        let _ = tokio::time::timeout(
+                                            WRITE_TIMEOUT,
+                                            ws_tx.send(Message::Text(err_txt.into())),
+                                        )
+                                        .await;
+                                    }
+                                    break;
+                                }
                             }
                             SelfHostedSignalEnvelope::PunchHoleReady {
                                 session_id,
@@ -8212,6 +8289,140 @@ fl3aukUsDUlz4BDDoj2g6JyJDxOk7K+tjPVEVJYbYlXH5M//eRWpibdk\n\
             rx_buf.windows(2).any(|w| w == [0x11, 0x33]),
             "expected CloseFrame 4403 (0x1133), got {rx_buf:?}"
         );
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn self_hosted_signal_heartbeat_reregisters_evicted_peer_and_rejects_unregistered_heartbeat()
+    {
+        let secret = "kuku_signal_eviction_test_key";
+        let state = RelayState::try_new(RelayConfig {
+            access_key: Some(secret.into()),
+            ..RelayConfig::default()
+        })
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = build_router(Arc::clone(&state));
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        // 1. Unregistered Heartbeat MUST NOT fake HeartbeatAck; it returns `peer_not_registered` error
+        let (mut unreg_ws, mut unreg_buf) = ws_connect(
+            port,
+            &format!("/v1/self-hosted/signal?token={secret}"),
+        )
+        .await
+        .unwrap();
+        let unreg_hb = SelfHostedSignalEnvelope::Heartbeat {
+            device_id: "ghost-dev".into(),
+            lan_addrs: vec![],
+            wan_addrs: vec![],
+            targets: None,
+            ext: RelayExtBag::default(),
+        };
+        unreg_ws
+            .write_all(&encode_client_text_frame(
+                &serde_json::to_string(&unreg_hb).unwrap(),
+            ))
+            .await
+            .unwrap();
+        let err_reply: SelfHostedSignalEnvelope = serde_json::from_str(
+            &read_server_text_frame(&mut unreg_ws, &mut unreg_buf).await,
+        )
+        .unwrap();
+        match err_reply {
+            SelfHostedSignalEnvelope::Error { code, .. } => {
+                assert_eq!(code, "peer_not_registered");
+            }
+            other => panic!("expected peer_not_registered error, got {other:?}"),
+        }
+
+        // 2. Registered peer evicted from `peer_shards` gets automatically re-registered on Heartbeat
+        let (mut host_ws, mut host_buf) = ws_connect(
+            port,
+            &format!("/v1/self-hosted/signal?token={secret}"),
+        )
+        .await
+        .unwrap();
+        let dev_id = "evicted-host-dev-1";
+        let reg_env = SelfHostedSignalEnvelope::RegisterHost {
+            registration: PeerAnnounceRequest {
+                device_id: dev_id.into(),
+                peer_code: "123456789".into(),
+                room_id: "evict-room-1".into(),
+                public_key_hex: None,
+                display_name: "Evict Host".into(),
+                os_platform: "linux".into(),
+                node_kind: serde_json::json!("desktop_agent"),
+                apk_flavor: None,
+                krp_port: 17590,
+                lan_addrs: vec!["192.168.1.50:17590".into()],
+                wan_addrs: vec![],
+                requires_pin: false,
+                targets: vec![],
+                ext: RelayExtBag::default(),
+            },
+        };
+        host_ws
+            .write_all(&encode_client_text_frame(
+                &serde_json::to_string(&reg_env).unwrap(),
+            ))
+            .await
+            .unwrap();
+        let reg_ack: SelfHostedSignalEnvelope = serde_json::from_str(
+            &read_server_text_frame(&mut host_ws, &mut host_buf).await,
+        )
+        .unwrap();
+        assert!(matches!(
+            reg_ack,
+            SelfHostedSignalEnvelope::Registered { .. }
+        ));
+        assert!(find_online_peer_by_target(&state, dev_id).await.is_some());
+
+        // Simulate peer eviction from `peer_shards`
+        {
+            let mut shard = state.peer_shards[hash_shard(dev_id, PEER_SHARDS)]
+                .lock()
+                .await;
+            shard.remove(dev_id);
+        }
+        assert!(find_online_peer_by_target(&state, dev_id).await.is_none());
+
+        // Heartbeat arrives -> server re-registers peer from its WS snapshot and returns HeartbeatAck
+        let hb_env = SelfHostedSignalEnvelope::Heartbeat {
+            device_id: dev_id.into(),
+            lan_addrs: vec!["192.168.1.51:17590".into()],
+            wan_addrs: vec!["203.0.113.10:17590".into()],
+            targets: None,
+            ext: RelayExtBag::default(),
+        };
+        host_ws
+            .write_all(&encode_client_text_frame(
+                &serde_json::to_string(&hb_env).unwrap(),
+            ))
+            .await
+            .unwrap();
+        let hb_ack: SelfHostedSignalEnvelope = serde_json::from_str(
+            &read_server_text_frame(&mut host_ws, &mut host_buf).await,
+        )
+        .unwrap();
+        assert!(matches!(
+            hb_ack,
+            SelfHostedSignalEnvelope::HeartbeatAck { .. }
+        ));
+        let restored = find_online_peer_by_target(&state, dev_id)
+            .await
+            .expect("evicted peer must be restored into directory on Heartbeat");
+        assert_eq!(restored.room_id, "evict-room-1");
+        assert!(restored.lan_addrs.contains(&"192.168.1.51:17590".to_string()));
+        assert!(restored.wan_addrs.contains(&"203.0.113.10:17590".to_string()));
+
         srv.abort();
     }
 }
