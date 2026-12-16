@@ -445,13 +445,9 @@ pub(crate) fn decode_uplink_frames(raw: &[u8]) -> Result<Vec<Message>, &'static 
                 out.push(Message::Binary(Bytes::copy_from_slice(slice)));
             }
             KIND_TEXT => {
-                if crate::is_forbidden_non_full_krp_frame(slice) {
-                    return Err(
-                        "e2ee_full_required_on_relay: plaintext KRP RPC forbidden on relay",
-                    );
-                }
-                let s = std::str::from_utf8(slice).map_err(|_| "invalid UTF-8 in text frame")?;
-                out.push(Message::Text(s.to_owned().into()));
+                return Err(
+                    "e2ee_full_required_on_relay: plaintext text frame forbidden on relay",
+                );
             }
             0x03..=0x0F | 0x80..=0xFE => {}
             KIND_EOF => out.push(Message::Close(None)),
@@ -554,19 +550,37 @@ async fn get_or_attach_http_tunnel(
     }
     let (base_sid, substream_tag) = split_substream_sid(clean_sid);
     let is_substream = substream_tag.is_some();
+    if is_substream && !state.has_registered_primary_session(base_sid) {
+        return Err(boxed_json_err(
+            StatusCode::FORBIDDEN,
+            "primary relay session required before opening substreams",
+        ));
+    }
 
-    let (verified_peer_tok, max_bytes_grant) = if let Some(ref contrib) = state.config.contributed {
-        if state.draining.load(Ordering::Relaxed) && !is_substream {
-            return Err(boxed_json_err(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "relay node is draining",
-            ));
-        }
-        let now = now_epoch_ms();
-        match verify_contributed_hmac_ticket(provided, base_sid, role, &contrib.ticket_secret, now)
-        {
-            Ok((_kbps, grant_bytes, jti_opt)) => {
-                if let Some((jti, exp)) = jti_opt {
+    let (verified_peer_tok, max_bytes_grant, ticket_max_kbps) =
+        if let Some(ref contrib) = state.config.contributed {
+            if state.draining.load(Ordering::Relaxed) && !is_substream {
+                return Err(boxed_json_err(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "relay node is draining",
+                ));
+            }
+            let now = now_epoch_ms();
+            match verify_contributed_hmac_ticket(
+                provided,
+                base_sid,
+                role,
+                &contrib.ticket_secret,
+                now,
+            ) {
+                Ok((kbps, grant_bytes, jti_opt)) => {
+                    let Some((jti, exp)) = jti_opt.filter(|(j, _)| !j.trim().is_empty()) else {
+                        state.record_ip_auth_failure(&observed_ip).await;
+                        return Err(boxed_json_err(
+                            StatusCode::UNAUTHORIZED,
+                            "relay ticket missing mandatory jti",
+                        ));
+                    };
                     let jti_key = format!("http:{}:{jti}", substream_tag.unwrap_or("main"));
                     match state.try_consume_jti(jti_key, exp, now).await {
                         Ok(()) => {}
@@ -593,26 +607,31 @@ async fn get_or_attach_http_tunnel(
                             ));
                         }
                     }
+                    (provided.to_owned(), grant_bytes, kbps)
                 }
-                (provided.to_owned(), grant_bytes)
+                Err(reason) => {
+                    state.record_ip_auth_failure(&observed_ip).await;
+                    return Err(boxed_json_err(StatusCode::UNAUTHORIZED, &reason));
+                }
             }
-            Err(reason) => {
-                state.record_ip_auth_failure(&observed_ip).await;
-                return Err(boxed_json_err(StatusCode::UNAUTHORIZED, &reason));
+        } else {
+            if let Some(resp) =
+                verify_access_key_guarded(state, headers, query_token, &observed_ip).await
+            {
+                return Err(Box::new(resp));
             }
+            (state.expected_key.clone(), 0, 0)
+        };
+
+    if is_substream {
+        if !state.try_register_substream(base_sid, clean_sid) {
+            return Err(boxed_json_err(
+                StatusCode::TOO_MANY_REQUESTS,
+                "maximum substream limit (32) exceeded for primary session",
+            ));
         }
     } else {
-        if let Some(resp) = verify_access_key_guarded(state, headers, query_token, &observed_ip).await {
-            return Err(Box::new(resp));
-        }
-        (state.expected_key.clone(), 0)
-    };
-
-    if is_substream && !state.try_register_substream(base_sid, clean_sid) {
-        return Err(boxed_json_err(
-            StatusCode::TOO_MANY_REQUESTS,
-            "maximum substream limit (32) exceeded for primary session",
-        ));
+        state.mark_primary_registered(base_sid);
     }
 
     if !is_substream
@@ -653,6 +672,7 @@ async fn get_or_attach_http_tunnel(
             role_pump,
             verified_peer_tok,
             max_bytes_grant,
+            ticket_max_kbps,
         )
         .await;
     });

@@ -174,10 +174,10 @@ pub(crate) enum RelayEndpoint {
     Http(Arc<http_relay::HttpRelayTunnelHub>),
 }
 
-type PendingPeerBundle = (RelayEndpoint, String, u64);
+type PendingPeerBundle = (RelayEndpoint, String, u64, u32);
 
 struct PendingSession {
-    host_slot: Option<(oneshot::Sender<PendingPeerBundle>, String, u64)>,
+    host_slot: Option<(oneshot::Sender<PendingPeerBundle>, String, u64, u32)>,
     controller_slot: Option<oneshot::Sender<PendingPeerBundle>>,
     created_at_ms: u64,
 }
@@ -186,11 +186,47 @@ impl PendingSession {
     fn is_live(&self) -> bool {
         self.host_slot
             .as_ref()
-            .is_some_and(|(tx, _, _)| !tx.is_closed())
+            .is_some_and(|(tx, _, _, _)| !tx.is_closed())
             || self
                 .controller_slot
                 .as_ref()
                 .is_some_and(|tx| !tx.is_closed())
+    }
+}
+
+struct TokenBucketLimiter {
+    rate_bytes_per_sec: f64,
+    burst_bytes: f64,
+    tokens: f64,
+    last_refill: Instant,
+}
+
+impl TokenBucketLimiter {
+    fn from_kbps(kbps: u32) -> Self {
+        let rate = ((kbps as f64) * 1000.0 / 8.0).max(4096.0);
+        let burst = (rate * 0.5).max(32.0 * 1024.0);
+        Self {
+            rate_bytes_per_sec: rate,
+            burst_bytes: burst,
+            tokens: burst,
+            last_refill: Instant::now(),
+        }
+    }
+
+    fn consume(&mut self, bytes: usize) -> Duration {
+        let now = Instant::now();
+        let dt = now.saturating_duration_since(self.last_refill).as_secs_f64();
+        self.last_refill = now;
+        self.tokens = (self.tokens + dt * self.rate_bytes_per_sec).min(self.burst_bytes);
+        let need = bytes as f64;
+        if self.tokens >= need {
+            self.tokens -= need;
+            Duration::ZERO
+        } else {
+            let deficit = need - self.tokens;
+            self.tokens = 0.0;
+            Duration::from_secs_f64((deficit / self.rate_bytes_per_sec).min(2.0))
+        }
     }
 }
 
@@ -443,6 +479,9 @@ struct UdpSessionPair {
     ctrl_bind_mac: [u8; 16],
     host_addr: Option<SocketAddr>,
     ctrl_addr: Option<SocketAddr>,
+    ticket_max_kbps: u32,
+    udp_window_sec: AtomicU64,
+    udp_window_bytes: AtomicU64,
     meter: Option<Arc<SessionMeterEntry>>,
 }
 
@@ -972,6 +1011,33 @@ impl RelayState {
         let _ = self.update_exit_tx.send(true);
     }
 
+    pub(crate) fn mark_primary_registered(&self, primary_sid: &str) {
+        let sidx = hash_shard(primary_sid, SESSION_SHARDS);
+        let now = now_epoch_ms();
+        let Ok(mut g) = self.substream_cancel_shards[sidx].write() else {
+            return;
+        };
+        let grp = g
+            .entry(primary_sid.to_owned())
+            .or_insert_with(|| PrimarySubstreamGroup {
+                cancel_tx: watch::channel(false).0,
+                last_active_ms: now,
+                primary_alive: true,
+                substream_sids: HashSet::new(),
+            });
+        grp.primary_alive = true;
+        grp.last_active_ms = now;
+    }
+
+    pub(crate) fn has_registered_primary_session(&self, primary_sid: &str) -> bool {
+        let sidx = hash_shard(primary_sid, SESSION_SHARDS);
+        self.substream_cancel_shards[sidx]
+            .read()
+            .ok()
+            .and_then(|g| g.get(primary_sid).map(|grp| grp.primary_alive))
+            .unwrap_or(false)
+    }
+
     fn ensure_primary_shutdown_token(&self, primary_sid: &str) -> Option<watch::Receiver<bool>> {
         let sidx = hash_shard(primary_sid, SESSION_SHARDS);
         let now = now_epoch_ms();
@@ -1443,6 +1509,23 @@ pub fn spawn_udp_relay(
 
         let dst_opt = state.udp_shards[sidx].read().ok().and_then(|guard| {
             let pair = guard.get(&udp_sid)?;
+            if pair.ticket_max_kbps > 0 {
+                let max_bytes_per_sec = ((pair.ticket_max_kbps as u64) * 1000 / 8)
+                    .saturating_mul(2)
+                    .max(64 * 1024);
+                let cur_sec = state.started_at.elapsed().as_secs();
+                if pair.udp_window_sec.load(Ordering::Relaxed) != cur_sec {
+                    pair.udp_window_sec.store(cur_sec, Ordering::Relaxed);
+                    pair.udp_window_bytes.store(0, Ordering::Relaxed);
+                }
+                if pair
+                    .udp_window_bytes
+                    .fetch_add(n as u64, Ordering::Relaxed)
+                    > max_bytes_per_sec
+                {
+                    return None;
+                }
+            }
             if dir == 0 && pair.ctrl_addr == Some(src_addr) {
                 if let Some(ref m) = pair.meter
                     && !m.try_record_relayed_bytes(n as u64, true)
@@ -3307,7 +3390,7 @@ async fn has_live_pending_host_slot(state: &RelayState, room_id: &str) -> bool {
         q.iter().any(|s| {
             s.host_slot
                 .as_ref()
-                .is_some_and(|(tx, _, _)| !tx.is_closed())
+                .is_some_and(|(tx, _, _, _)| !tx.is_closed())
         })
     })
 }
@@ -4055,26 +4138,43 @@ async fn ws_relay_upgrade(
     }
     let (base_sid, substream_tag) = split_substream_sid(clean_sid);
     let is_substream = substream_tag.is_some();
+    if is_substream && !state.has_registered_primary_session(base_sid) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "primary relay session required before opening substreams"
+            })),
+        )
+            .into_response();
+    }
 
     let provided = extract_request_token(&headers, &q.token);
-    let (verified_tok, max_bytes_grant) = if let Some(ref contrib) = state.config.contributed {
-        if state.draining.load(Ordering::Relaxed) && !is_substream {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(serde_json::json!({ "error": "relay node is draining" })),
-            )
-                .into_response();
-        }
-        let now = now_epoch_ms();
-        match verify_contributed_hmac_ticket(
-            provided,
-            base_sid,
-            role,
-            &contrib.ticket_secret,
-            now,
-        ) {
-            Ok((_kbps, grant_bytes, jti_opt)) => {
-                if let Some((jti, exp)) = jti_opt {
+    let (verified_tok, max_bytes_grant, ticket_max_kbps) =
+        if let Some(ref contrib) = state.config.contributed {
+            if state.draining.load(Ordering::Relaxed) && !is_substream {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(serde_json::json!({ "error": "relay node is draining" })),
+                )
+                    .into_response();
+            }
+            let now = now_epoch_ms();
+            match verify_contributed_hmac_ticket(
+                provided,
+                base_sid,
+                role,
+                &contrib.ticket_secret,
+                now,
+            ) {
+                Ok((kbps, grant_bytes, jti_opt)) => {
+                    let Some((jti, exp)) = jti_opt.filter(|(j, _)| !j.trim().is_empty()) else {
+                        state.record_ip_auth_failure(&observed_ip).await;
+                        return (
+                            StatusCode::UNAUTHORIZED,
+                            Json(serde_json::json!({ "error": "relay ticket missing mandatory jti" })),
+                        )
+                            .into_response();
+                    };
                     let jti_key = match substream_tag {
                         Some(tag) => format!("{tag}:{jti}"),
                         None => jti,
@@ -4097,31 +4197,36 @@ async fn ws_relay_upgrade(
                                 .into_response();
                         }
                     }
+                    (provided.to_owned(), grant_bytes, kbps)
                 }
-                (provided.to_owned(), grant_bytes)
+                Err(reason) => {
+                    state.record_ip_auth_failure(&observed_ip).await;
+                    return (
+                        StatusCode::UNAUTHORIZED,
+                        Json(serde_json::json!({ "error": reason })),
+                    )
+                        .into_response();
+                }
             }
-            Err(reason) => {
-                state.record_ip_auth_failure(&observed_ip).await;
-                return (
-                    StatusCode::UNAUTHORIZED,
-                    Json(serde_json::json!({ "error": reason })),
-                )
-                    .into_response();
+        } else {
+            if let Some(resp) =
+                verify_access_key_guarded(&state, &headers, &q.token, &observed_ip).await
+            {
+                return resp;
             }
+            (state.expected_key.clone(), 0, 0)
+        };
+
+    if is_substream {
+        if !state.try_register_substream(base_sid, clean_sid) {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(serde_json::json!({ "error": "maximum substream limit (32) exceeded for primary session" })),
+            )
+                .into_response();
         }
     } else {
-        if let Some(resp) = verify_access_key_guarded(&state, &headers, &q.token, &observed_ip).await {
-            return resp;
-        }
-        (state.expected_key.clone(), 0)
-    };
-
-    if is_substream && !state.try_register_substream(base_sid, clean_sid) {
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            Json(serde_json::json!({ "error": "maximum substream limit (32) exceeded for primary session" })),
-        )
-            .into_response();
+        state.mark_primary_registered(base_sid);
     }
 
     if !is_substream
@@ -4155,6 +4260,7 @@ async fn ws_relay_upgrade(
                 role_owned,
                 verified_tok,
                 max_bytes_grant,
+                ticket_max_kbps,
             )
         });
     if let Ok(hv) = HeaderValue::from_str(&caps_str) {
@@ -4188,6 +4294,13 @@ async fn http_stream_tunnel(
         return (StatusCode::TOO_MANY_REQUESTS, "rate limited").into_response();
     }
     let (base_sid, substream_tag) = split_substream_sid(clean_sid);
+    if substream_tag.is_some() && !state.has_registered_primary_session(base_sid) {
+        return (
+            StatusCode::FORBIDDEN,
+            "primary relay session required before opening substreams",
+        )
+            .into_response();
+    }
     if state.config.contributed.is_some()
         && state.draining.load(Ordering::Relaxed)
         && substream_tag.is_none()
@@ -4195,7 +4308,7 @@ async fn http_stream_tunnel(
         return (StatusCode::SERVICE_UNAVAILABLE, "relay node is draining").into_response();
     }
     let provided = extract_request_token(&headers, &q.token);
-    let max_bytes_grant = if let Some(ref contrib) = state.config.contributed {
+    let (max_bytes_grant, ticket_max_kbps) = if let Some(ref contrib) = state.config.contributed {
         let now = now_epoch_ms();
         match verify_contributed_hmac_ticket(
             provided,
@@ -4204,26 +4317,32 @@ async fn http_stream_tunnel(
             &contrib.ticket_secret,
             now,
         ) {
-            Ok((_kbps, grant_bytes, jti_opt)) => {
-                if let Some((jti, exp)) = jti_opt {
-                    let jti_key = format!("stream:{}:{jti}", substream_tag.unwrap_or("main"));
-                    match state.try_consume_jti(jti_key, exp, now).await {
-                        Ok(()) => {}
-                        Err(JtiConsumeError::ReplayBlocked) => {
-                            state.record_ip_auth_failure(&observed_ip).await;
-                            return (StatusCode::UNAUTHORIZED, "relay ticket replay blocked")
-                                .into_response();
-                        }
-                        Err(JtiConsumeError::CacheSaturated) => {
-                            return (
-                                StatusCode::SERVICE_UNAVAILABLE,
-                                "relay anti-replay cache saturated",
-                            )
-                                .into_response();
-                        }
+            Ok((kbps, grant_bytes, jti_opt)) => {
+                let Some((jti, exp)) = jti_opt.filter(|(j, _)| !j.trim().is_empty()) else {
+                    state.record_ip_auth_failure(&observed_ip).await;
+                    return (
+                        StatusCode::UNAUTHORIZED,
+                        "relay ticket missing mandatory jti",
+                    )
+                        .into_response();
+                };
+                let jti_key = format!("stream:{}:{jti}", substream_tag.unwrap_or("main"));
+                match state.try_consume_jti(jti_key, exp, now).await {
+                    Ok(()) => {}
+                    Err(JtiConsumeError::ReplayBlocked) => {
+                        state.record_ip_auth_failure(&observed_ip).await;
+                        return (StatusCode::UNAUTHORIZED, "relay ticket replay blocked")
+                            .into_response();
+                    }
+                    Err(JtiConsumeError::CacheSaturated) => {
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "relay anti-replay cache saturated",
+                        )
+                            .into_response();
                     }
                 }
-                grant_bytes
+                (grant_bytes, kbps)
             }
             Err(reason) => {
                 state.record_ip_auth_failure(&observed_ip).await;
@@ -4234,14 +4353,18 @@ async fn http_stream_tunnel(
         if let Some(resp) = verify_access_key_guarded(&state, &headers, &q.token, &observed_ip).await {
             return resp;
         }
-        0
+        (0, 0)
     };
-    if substream_tag.is_some() && !state.try_register_substream(base_sid, clean_sid) {
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            "maximum substream limit (32) exceeded for primary session",
-        )
-            .into_response();
+    if substream_tag.is_some() {
+        if !state.try_register_substream(base_sid, clean_sid) {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                "maximum substream limit (32) exceeded for primary session",
+            )
+                .into_response();
+        }
+    } else {
+        state.mark_primary_registered(base_sid);
     }
     if substream_tag.is_none()
         && state.max_sessions > 0
@@ -4259,6 +4382,9 @@ async fn http_stream_tunnel(
     let (my_tx, my_rx) = mpsc::channel::<bytes::Bytes>(64);
     let paired_opt = {
         let mut guard = state.stream_shards[sidx].lock().await;
+        if let Some(queue) = guard.get_mut(&pipe_key) {
+            queue.retain(|s| now.saturating_sub(s.created_at_ms) < PENDING_SESSION_TTL_MS);
+        }
         if let Some(queue) = guard.get_mut(&pipe_key)
             && let Some(mut entry) = queue.pop_front()
             && let Some(peer_rx) = entry.rx_from_peer.take()
@@ -4271,7 +4397,7 @@ async fn http_stream_tunnel(
             None
         }
     };
-    let (tx_to_peer, mut rx_from_peer) = if let Some(pair) = paired_opt {
+    let (tx_to_peer, rx_from_peer) = if let Some(pair) = paired_opt {
         let _ = my_tx;
         let _ = my_rx;
         pair
@@ -4293,6 +4419,7 @@ async fn http_stream_tunnel(
         (peer_in_tx, my_rx)
     };
     let mut cancel_rx_opt = state.subscribe_substream_shutdown(base_sid);
+    let out_cancel_rx_opt = state.subscribe_substream_shutdown(base_sid);
     let stream_meter = state
         .config
         .contributed
@@ -4301,21 +4428,27 @@ async fn http_stream_tunnel(
     let is_ctrl_sender = role == "controller";
     let st_in = Arc::clone(&state);
     let mut in_stream = req.into_body().into_data_stream();
+    const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
     tokio::spawn(async move {
         let _pipe_guard = stream_meter.as_ref().map(|m| {
             m.active_pipes.fetch_add(1, Ordering::Relaxed);
             MeterPipeGuard(Arc::clone(m))
         });
-        let mut is_first_chunk = true;
+        let mut lim = (ticket_max_kbps > 0).then(|| TokenBucketLimiter::from_kbps(ticket_max_kbps));
+        let mut header_verified = false;
+        let mut header_probe = Vec::with_capacity(34);
         loop {
             let chunk_opt = if let Some(ref mut cancel_rx) = cancel_rx_opt {
                 tokio::select! {
                     biased;
                     _ = cancel_rx.changed() => None,
-                    next = in_stream.next() => next,
+                    next = tokio::time::timeout(STREAM_IDLE_TIMEOUT, in_stream.next()) => next.ok().flatten(),
                 }
             } else {
-                in_stream.next().await
+                tokio::time::timeout(STREAM_IDLE_TIMEOUT, in_stream.next())
+                    .await
+                    .ok()
+                    .flatten()
             };
             let Some(Ok(chunk)) = chunk_opt else {
                 break;
@@ -4323,13 +4456,46 @@ async fn http_stream_tunnel(
             if chunk.is_empty() {
                 continue;
             }
-            let n = chunk.len() as u64;
-            if is_first_chunk {
-                is_first_chunk = false;
-                if is_forbidden_non_full_krp_frame(&chunk) {
-                    break;
+            if !header_verified {
+                let take_n = (34usize.saturating_sub(header_probe.len())).min(chunk.len());
+                header_probe.extend_from_slice(&chunk[..take_n]);
+                match is_valid_stream_e2ee_prefix(&header_probe) {
+                    Some(true) => header_verified = true,
+                    Some(false) => break,
+                    None => {
+                        if header_probe.len() >= 34 {
+                            break;
+                        }
+                        if chunk.len() == take_n {
+                            continue;
+                        }
+                    }
                 }
             }
+            if let Some(ref mut l) = lim {
+                let delay = l.consume(chunk.len());
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+            }
+            let out_chunk = if !header_probe.is_empty() {
+                if header_probe.as_slice() == &chunk[..header_probe.len().min(chunk.len())]
+                    && header_probe.len() <= chunk.len()
+                {
+                    header_probe.clear();
+                    chunk
+                } else {
+                    let already_in_probe = 34usize.min(header_probe.len()).min(chunk.len());
+                    let mut combined = Vec::with_capacity(header_probe.len() + chunk.len());
+                    combined.extend_from_slice(&header_probe);
+                    combined.extend_from_slice(&chunk[already_in_probe..]);
+                    header_probe.clear();
+                    bytes::Bytes::from(combined)
+                }
+            } else {
+                chunk
+            };
+            let n = out_chunk.len() as u64;
             if let Some(ref mt) = stream_meter
                 && !mt.try_record_relayed_bytes(n, is_ctrl_sender)
             {
@@ -4338,16 +4504,32 @@ async fn http_stream_tunnel(
             st_in.total_bytes_relayed.fetch_add(n, Ordering::Relaxed);
             st_in.rx_bytes_total.fetch_add(n, Ordering::Relaxed);
             st_in.tx_bytes_total.fetch_add(n, Ordering::Relaxed);
-            if tx_to_peer.send(chunk).await.is_err() {
+            if tx_to_peer.send(out_chunk).await.is_err() {
                 break;
             }
         }
     });
-    let out_stream = futures_util::stream::poll_fn(move |cx| {
-        rx_from_peer
-            .poll_recv(cx)
-            .map(|opt| opt.map(Ok::<bytes::Bytes, std::io::Error>))
-    });
+    let out_stream = futures_util::stream::unfold(
+        (rx_from_peer, out_cancel_rx_opt),
+        |(mut rx, mut cancel_opt)| async move {
+            if cancel_opt.as_ref().is_some_and(|c| *c.borrow()) {
+                return None;
+            }
+            let item = if let Some(ref mut c) = cancel_opt {
+                tokio::select! {
+                    biased;
+                    _ = c.changed() => None,
+                    res = tokio::time::timeout(STREAM_IDLE_TIMEOUT, rx.recv()) => res.ok().flatten(),
+                }
+            } else {
+                tokio::time::timeout(STREAM_IDLE_TIMEOUT, rx.recv())
+                    .await
+                    .ok()
+                    .flatten()
+            };
+            item.map(|b| (Ok::<bytes::Bytes, std::io::Error>(b), (rx, cancel_opt)))
+        },
+    );
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/octet-stream")
@@ -4411,20 +4593,13 @@ async fn wait_controller_for_host_join(
                                 }
                                 early.push_back(Message::Binary(b));
                             }
-                            Some(Ok(Message::Text(t))) => {
-                                if is_forbidden_non_full_krp_frame(t.as_bytes()) {
-                                    let _ = tokio::time::timeout(
-                                        Duration::from_secs(2),
-                                        ws.send(Message::Close(Some(non_full_e2ee_close_frame()))),
-                                    )
-                                    .await;
-                                    return None;
-                                }
-                                early_bytes = early_bytes.saturating_add(t.len());
-                                if early.len() >= 16 || early_bytes > 64 * 1024 {
-                                    return None;
-                                }
-                                early.push_back(Message::Text(t));
+                            Some(Ok(Message::Text(_))) => {
+                                let _ = tokio::time::timeout(
+                                    Duration::from_secs(2),
+                                    ws.send(Message::Close(Some(non_full_e2ee_close_frame()))),
+                                )
+                                .await;
+                                return None;
                             }
                             Some(Ok(Message::Ping(p))) => {
                                 if tokio::time::timeout(
@@ -4492,6 +4667,13 @@ async fn wait_controller_for_host_join(
     }
 }
 
+fn merge_ticket_max_kbps(a: u32, b: u32) -> u32 {
+    match (a, b) {
+        (0, x) | (x, 0) => x,
+        (x, y) => x.min(y),
+    }
+}
+
 pub(crate) async fn handle_relay_pair(
     socket: RelayEndpoint,
     state: Arc<RelayState>,
@@ -4499,6 +4681,7 @@ pub(crate) async fn handle_relay_pair(
     role: String,
     peer_token: String,
     max_bytes_grant: u64,
+    ticket_max_kbps: u32,
 ) {
     let (base_sid_str, sub_tag_opt) = split_substream_sid(&session_id);
     let is_media_lane_early = sub_tag_opt.is_some();
@@ -4508,13 +4691,13 @@ pub(crate) async fn handle_relay_pair(
         let mut guard = state.session_shards[sidx].lock().await;
         let now = now_epoch_ms();
         if role == "controller" {
-            let mut sock_opt = Some((socket, peer_token, max_bytes_grant));
+            let mut sock_opt = Some((socket, peer_token, max_bytes_grant, ticket_max_kbps));
             if let Some(queue) = guard.get_mut(&session_id) {
                 while queue.front().is_some_and(|e| e.host_slot.is_some()) {
                     let Some(mut entry) = queue.pop_front() else {
                         break;
                     };
-                    if let Some((host_tx, _htok, _hgrant)) = entry.host_slot.take()
+                    if let Some((host_tx, _htok, _hgrant, _hkbps)) = entry.host_slot.take()
                         && let Some(ctrl_bundle) = sock_opt.take()
                     {
                         match host_tx.send(ctrl_bundle) {
@@ -4529,7 +4712,7 @@ pub(crate) async fn handle_relay_pair(
                     guard.remove(&session_id);
                 }
             }
-            if let Some((ctrl_sock, ctrl_tok, ctrl_grant)) = sock_opt {
+            if let Some((ctrl_sock, ctrl_tok, ctrl_grant, ctrl_kbps)) = sock_opt {
                 let (tx, rx) = oneshot::channel();
                 let q = guard.entry(session_id.clone()).or_default();
                 if q.len() >= 32 {
@@ -4545,13 +4728,14 @@ pub(crate) async fn handle_relay_pair(
                 });
                 drop(guard);
                 let res = wait_controller_for_host_join(ctrl_sock, rx).await.map(
-                    |((host_ws, host_tok, host_grant), ready_ctrl_ws)| {
+                    |((host_ws, host_tok, host_grant, host_kbps), ready_ctrl_ws)| {
                         (
                             host_ws,
                             ready_ctrl_ws,
                             host_tok,
                             ctrl_tok,
                             host_grant.max(ctrl_grant),
+                            merge_ticket_max_kbps(host_kbps, ctrl_kbps),
                         )
                     },
                 );
@@ -4573,7 +4757,7 @@ pub(crate) async fn handle_relay_pair(
                 None
             }
         } else {
-            let mut host_opt = Some((socket, peer_token, max_bytes_grant));
+            let mut host_opt = Some((socket, peer_token, max_bytes_grant, ticket_max_kbps));
             if let Some(queue) = guard.get_mut(&session_id) {
                 while queue.front().is_some_and(|e| e.controller_slot.is_some()) {
                     let Some(mut entry) = queue.pop_front() else {
@@ -4594,7 +4778,7 @@ pub(crate) async fn handle_relay_pair(
                     guard.remove(&session_id);
                 }
             }
-            if let Some((host_sock, host_tok, host_grant)) = host_opt {
+            if let Some((host_sock, host_tok, host_grant, host_kbps)) = host_opt {
                 let (tx, rx) = oneshot::channel();
                 let q = guard.entry(session_id.clone()).or_default();
                 if q.len() >= 32 {
@@ -4604,18 +4788,19 @@ pub(crate) async fn handle_relay_pair(
                     return;
                 }
                 q.push_back(PendingSession {
-                    host_slot: Some((tx, host_tok.clone(), host_grant)),
+                    host_slot: Some((tx, host_tok.clone(), host_grant, host_kbps)),
                     controller_slot: None,
                     created_at_ms: now,
                 });
                 drop(guard);
                 let res = match tokio::time::timeout(Duration::from_secs(90), rx).await {
-                    Ok(Ok((ctrl_ws, ctrl_tok, ctrl_grant))) => Some((
+                    Ok(Ok((ctrl_ws, ctrl_tok, ctrl_grant, ctrl_kbps))) => Some((
                         host_sock,
                         ctrl_ws,
                         host_tok,
                         ctrl_tok,
                         host_grant.max(ctrl_grant),
+                        merge_ticket_max_kbps(host_kbps, ctrl_kbps),
                     )),
                     _ => None,
                 };
@@ -4639,7 +4824,7 @@ pub(crate) async fn handle_relay_pair(
         }
     };
 
-    let Some((host_ws, ctrl_ws, host_tok, ctrl_tok, grant_bytes)) = peer_opt else {
+    let Some((host_ws, ctrl_ws, host_tok, ctrl_tok, grant_bytes, eff_kbps)) = peer_opt else {
         return;
     };
 
@@ -4651,6 +4836,7 @@ pub(crate) async fn handle_relay_pair(
         &host_tok,
         &ctrl_tok,
         grant_bytes,
+        eff_kbps,
     )
     .await;
 }
@@ -4669,45 +4855,62 @@ impl Drop for MeterPipeGuard {
     }
 }
 
-/// Stateless `O(1)` relay edge wire check: blocks Direct-only `Weak` (`0x7D`), Direct-only `Clear`
-/// (`0x7C`), unsealed KRP bulk video/audio headers (`0x10`/`0x13`), and plaintext JSON `ch-rpc`
-/// frames from ever traversing a relay node.
+/// Stateless `O(1)` KRP-E2EE strict wire whitelist: permits ONLY genuine KRP v1 X25519 / media-bind
+/// handshake frames (`0x7E`, sub-opcode `0x01 | 0x02 | 0x11 | 0x12`, `<= 64B`) and full
+/// `ChaCha20-Poly1305` sealed frames (`0x7F`).
+///
+/// Unconditionally rejects (`Close 4403`, 0 bytes forwarded) ALL other protocols and frame types:
+/// - Direct-only `Weak` (`0x7D`) / `Clear` (`0x7C`) and unencrypted KRP video/audio/JSON
+/// - Generic proxy/VPN/C2 tunnels (`SOCKS5` `0x05`, `TLS-in-WS` `0x16`, `HTTP/CONNECT`, `SSH`,
+///   `VLESS`, `VMess`, `Trojan`, `Shadowsocks`, `WireGuard`, arbitrary JSON/Text).
 #[inline]
 pub(crate) fn is_forbidden_non_full_krp_frame(payload: &[u8]) -> bool {
     let Some(&first) = payload.first() else {
         return false;
     };
-    if first == 0x7C || first == 0x7D {
-        return true;
-    }
-    if first == 0x10
-        && payload.len() >= 24
-        && (1..=6).contains(&payload[1])
-        && payload[2] <= 0x07
-        && payload[3] == 0
-    {
-        return true;
-    }
-    if first == 0x13 && payload.len() >= 16 && payload[1] <= 2 {
-        return true;
-    }
-    let scan_cap = payload.len().min(4096);
-    if let Some(ws_off) = payload[..scan_cap]
-        .iter()
-        .position(|b| !b.is_ascii_whitespace())
-        && payload[ws_off] == b'{'
-    {
-        let json_end = (ws_off + 4096).min(payload.len());
-        let head = String::from_utf8_lossy(&payload[ws_off..json_end]);
-        if head.contains("\"method\"")
-            || head.contains("\"event\"")
-            || head.contains("\"reply\"")
-            || head.contains("\"jsonrpc\"")
-        {
-            return true;
+    match first {
+        0x7E => {
+            payload.len() < 2
+                || payload.len() > 64
+                || !matches!(payload[1], 0x01 | 0x02 | 0x11 | 0x12)
         }
+        0x7F => false,
+        _ => true,
     }
-    false
+}
+
+#[inline]
+fn is_valid_stream_e2ee_prefix(prefix: &[u8]) -> Option<bool> {
+    let &first = prefix.first()?;
+    match first {
+        0x7E => {
+            if prefix.len() < 2 {
+                return None;
+            }
+            if !matches!(prefix[1], 0x01 | 0x02 | 0x11 | 0x12) {
+                return Some(false);
+            }
+            if prefix.len() < 34 {
+                None
+            } else {
+                Some(true)
+            }
+        }
+        0x7F => {
+            if prefix.len() < 10 {
+                return None;
+            }
+            if !matches!(prefix[9], 0x01 | 0x02) {
+                return Some(false);
+            }
+            if prefix.len() < 26 {
+                None
+            } else {
+                Some(true)
+            }
+        }
+        _ => Some(false),
+    }
 }
 
 fn non_full_e2ee_close_frame() -> axum::extract::ws::CloseFrame {
@@ -4743,14 +4946,15 @@ fn map_zero_copy_msg(
     state: &RelayState,
     meter: Option<&SessionMeterEntry>,
     is_ctrl_to_host: bool,
-) -> ControlFlow<RelayPipeStopReason, Option<Message>> {
+) -> ControlFlow<RelayPipeStopReason, (Option<Message>, usize)> {
     match m {
         Message::Close(_) => ControlFlow::Break(RelayPipeStopReason::NormalClose),
         Message::Binary(b) => {
             if is_forbidden_non_full_krp_frame(&b) {
                 return ControlFlow::Break(RelayPipeStopReason::ForbiddenNonFullE2ee);
             }
-            let n = b.len() as u64;
+            let len = b.len();
+            let n = len as u64;
             if let Some(mt) = meter
                 && !mt.try_record_relayed_bytes(n, is_ctrl_to_host)
             {
@@ -4759,24 +4963,11 @@ fn map_zero_copy_msg(
             state.total_bytes_relayed.fetch_add(n, Ordering::Relaxed);
             state.rx_bytes_total.fetch_add(n, Ordering::Relaxed);
             state.tx_bytes_total.fetch_add(n, Ordering::Relaxed);
-            ControlFlow::Continue(Some(Message::Binary(b)))
+            let pace_bytes = if len > 1024 { len } else { 0 };
+            ControlFlow::Continue((Some(Message::Binary(b)), pace_bytes))
         }
-        Message::Text(t) => {
-            if is_forbidden_non_full_krp_frame(t.as_bytes()) {
-                return ControlFlow::Break(RelayPipeStopReason::ForbiddenNonFullE2ee);
-            }
-            let n = t.len() as u64;
-            if let Some(mt) = meter
-                && !mt.try_record_relayed_bytes(n, is_ctrl_to_host)
-            {
-                return ControlFlow::Break(RelayPipeStopReason::QuotaExhausted);
-            }
-            state.total_bytes_relayed.fetch_add(n, Ordering::Relaxed);
-            state.rx_bytes_total.fetch_add(n, Ordering::Relaxed);
-            state.tx_bytes_total.fetch_add(n, Ordering::Relaxed);
-            ControlFlow::Continue(Some(Message::Text(t)))
-        }
-        Message::Ping(_) | Message::Pong(_) => ControlFlow::Continue(None),
+        Message::Text(_) => ControlFlow::Break(RelayPipeStopReason::ForbiddenNonFullE2ee),
+        Message::Ping(_) | Message::Pong(_) => ControlFlow::Continue((None, 0)),
     }
 }
 
@@ -4913,15 +5104,18 @@ impl RelayEndpoint {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn pump_one_way(
     mut rx: RelayPeerRx,
     mut tx: RelayPeerTx,
     state: Arc<RelayState>,
     meter: Option<Arc<SessionMeterEntry>>,
+    ticket_max_kbps: u32,
     is_ctrl_to_host: bool,
     peer_stop_tx: tokio::sync::watch::Sender<Option<RelayPipeStopReason>>,
     mut peer_stop_rx: tokio::sync::watch::Receiver<Option<RelayPipeStopReason>>,
 ) -> RelayPipeStopReason {
+    let mut lim = (ticket_max_kbps > 0).then(|| TokenBucketLimiter::from_kbps(ticket_max_kbps));
     let mut ping_iv = tokio::time::interval(Duration::from_secs(25));
     ping_iv.tick().await;
     let mut write_timer = Box::pin(tokio::time::sleep(WRITE_TIMEOUT));
@@ -4959,11 +5153,20 @@ async fn pump_one_way(
                         exit_reason = reason;
                         break;
                     }
-                    ControlFlow::Continue(None) => {}
-                    ControlFlow::Continue(Some(first_out)) => {
+                    ControlFlow::Continue((None, _)) => {}
+                    ControlFlow::Continue((Some(first_out), batch_pace_bytes)) => {
+                        if batch_pace_bytes > 0
+                            && let Some(ref mut l) = lim
+                        {
+                            let delay = l.consume(batch_pace_bytes);
+                            if !delay.is_zero() {
+                                tokio::time::sleep(delay).await;
+                            }
+                        }
                         write_timer.as_mut().reset(tokio::time::Instant::now() + WRITE_TIMEOUT);
                         let mut should_exit = false;
                         let mut send_close_reason: Option<RelayPipeStopReason> = None;
+                        let mut extra_pace_bytes: usize = 0;
                         let batch_ok = {
                             let batch_fut = async {
                                 tx.feed_msg(first_out).await?;
@@ -4984,10 +5187,11 @@ async fn pump_one_way(
                                             should_exit = true;
                                             break;
                                         }
-                                        ControlFlow::Continue(Some(out_m)) => {
+                                        ControlFlow::Continue((Some(out_m), extra_pace)) => {
+                                            extra_pace_bytes = extra_pace_bytes.saturating_add(extra_pace);
                                             tx.feed_msg(out_m).await?;
                                         }
-                                        ControlFlow::Continue(None) => {}
+                                        ControlFlow::Continue((None, _)) => {}
                                     }
                                 }
                                 tx.flush_batch().await
@@ -5011,6 +5215,14 @@ async fn pump_one_way(
                         if should_exit {
                             break;
                         }
+                        if extra_pace_bytes > 0
+                            && let Some(ref mut l) = lim
+                        {
+                            let delay = l.consume(extra_pace_bytes);
+                            if !delay.is_zero() {
+                                tokio::time::sleep(delay).await;
+                            }
+                        }
                     }
                 }
             }
@@ -5025,6 +5237,7 @@ async fn pump_one_way(
     exit_reason
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn bridge_two_peers(
     host_ep: RelayEndpoint,
     ctrl_ep: RelayEndpoint,
@@ -5033,6 +5246,7 @@ async fn bridge_two_peers(
     host_tok: &str,
     ctrl_tok: &str,
     max_bytes_grant: u64,
+    ticket_max_kbps: u32,
 ) {
     let (base_sid, sub_tag) = split_substream_sid(session_id);
     let is_media_lane = sub_tag.is_some();
@@ -5070,6 +5284,9 @@ async fn bridge_two_peers(
                 ctrl_bind_mac: derive_udp_bind_mac(false, session_id, ctrl_tok),
                 host_addr: None,
                 ctrl_addr: None,
+                ticket_max_kbps,
+                udp_window_sec: AtomicU64::new(0),
+                udp_window_bytes: AtomicU64::new(0),
                 meter: meter_opt.clone(),
             },
         );
@@ -5093,6 +5310,7 @@ async fn bridge_two_peers(
         ctrl_tx,
         Arc::clone(&state),
         meter_opt.clone(),
+        ticket_max_kbps,
         false,
         peer_stop_tx.clone(),
         peer_stop_rx.clone(),
@@ -5102,6 +5320,7 @@ async fn bridge_two_peers(
         host_tx,
         Arc::clone(&state),
         meter_opt.clone(),
+        ticket_max_kbps,
         true,
         peer_stop_tx.clone(),
         peer_stop_rx,
@@ -5378,11 +5597,11 @@ mod tests {
         .unwrap();
 
         ctrl_ws
-            .write_all(&encode_client_binary_frame(b"CTRL_PING"))
+            .write_all(&encode_client_binary_frame(b"\x7FCTRL_P_1"))
             .await
             .unwrap();
         host_media
-            .write_all(&encode_client_binary_frame(b"VIDEO_NAL"))
+            .write_all(&encode_client_binary_frame(b"\x7FVID_NAL1"))
             .await
             .unwrap();
 
@@ -5391,13 +5610,13 @@ mod tests {
             let n = host_ws.read(&mut tmp).await.unwrap();
             host_leftover.extend_from_slice(&tmp[..n]);
         }
-        assert_eq!(&host_leftover[2..11], b"CTRL_PING");
+        assert_eq!(&host_leftover[2..11], b"\x7FCTRL_P_1");
 
         while media_leftover.len() < 11 {
             let n = ctrl_media.read(&mut tmp).await.unwrap();
             media_leftover.extend_from_slice(&tmp[..n]);
         }
-        assert_eq!(&media_leftover[2..11], b"VIDEO_NAL");
+        assert_eq!(&media_leftover[2..11], b"\x7FVID_NAL1");
 
         // Verify authenticated KRP-UDP bind & forwarding for `room-alpha`
         let udp_sid = derive_udp_sid("room-alpha");
@@ -5770,8 +5989,10 @@ mod tests {
         .unwrap();
 
         // 3. Send 30B + 30B (= 60B <= 60B grant, both pass), then 10B (70B > 60B grant -> blocked BEFORE forwarding + 4402 cutoff + final usage-report)
+        let mut pkt_a = [0xAAu8; 30];
+        pkt_a[0] = 0x7F;
         ctrl_ws
-            .write_all(&encode_client_binary_frame(&[0xAAu8; 30]))
+            .write_all(&encode_client_binary_frame(&pkt_a))
             .await
             .unwrap();
         let mut tmp = [0u8; 128];
@@ -5779,20 +6000,24 @@ mod tests {
             let n = host_ws.read(&mut tmp).await.unwrap();
             host_leftover.extend_from_slice(&tmp[..n]);
         }
-        assert_eq!(&host_leftover[2..32], &[0xAAu8; 30]);
+        assert_eq!(&host_leftover[2..32], &pkt_a);
 
+        let mut pkt_b = [0xBBu8; 30];
+        pkt_b[0] = 0x7F;
         ctrl_ws
-            .write_all(&encode_client_binary_frame(&[0xBBu8; 30]))
+            .write_all(&encode_client_binary_frame(&pkt_b))
             .await
             .unwrap();
         while host_leftover.len() < 64 {
             let n = host_ws.read(&mut tmp).await.unwrap();
             host_leftover.extend_from_slice(&tmp[..n]);
         }
-        assert_eq!(&host_leftover[34..64], &[0xBBu8; 30]);
+        assert_eq!(&host_leftover[34..64], &pkt_b);
 
+        let mut pkt_c = [0xCCu8; 10];
+        pkt_c[0] = 0x7F;
         ctrl_ws
-            .write_all(&encode_client_binary_frame(&[0xCCu8; 10]))
+            .write_all(&encode_client_binary_frame(&pkt_c))
             .await
             .unwrap();
 
@@ -6728,7 +6953,7 @@ fl3aukUsDUlz4BDDoj2g6JyJDxOk7K+tjPVEVJYbYlXH5M//eRWpibdk\n\
 
         let (mut host_stream, mut host_rem) = host_join.await.unwrap();
         host_stream
-            .write_all(&encode_client_binary_frame(b"sh-host-frame-alpha"))
+            .write_all(&encode_client_binary_frame(b"\x7Fsh-host-frame-alph"))
             .await
             .unwrap();
 
@@ -6743,13 +6968,13 @@ fl3aukUsDUlz4BDDoj2g6JyJDxOk7K+tjPVEVJYbYlXH5M//eRWpibdk\n\
             .await
             .unwrap();
         assert_eq!(poll_bytes[0], 0x01);
-        assert_eq!(&poll_bytes[13..13 + 19], b"sh-host-frame-alpha");
+        assert_eq!(&poll_bytes[13..13 + 19], b"\x7Fsh-host-frame-alph");
 
         let mut up_frame = Vec::new();
         up_frame.push(0x01);
         up_frame.extend_from_slice(&0u64.to_le_bytes());
         up_frame.extend_from_slice(&(18u32).to_le_bytes());
-        up_frame.extend_from_slice(b"sh-ctrl-input-beta");
+        up_frame.extend_from_slice(b"\x7Fsh-ctrl-input-bet");
 
         let up_resp = https_client
             .post(format!(
@@ -6772,7 +6997,7 @@ fl3aukUsDUlz4BDDoj2g6JyJDxOk7K+tjPVEVJYbYlXH5M//eRWpibdk\n\
         }
         assert_eq!(host_rem[0], 0x82);
         assert_eq!(host_rem[1] as usize, 18);
-        assert_eq!(&host_rem[2..2 + 18], b"sh-ctrl-input-beta");
+        assert_eq!(&host_rem[2..2 + 18], b"\x7Fsh-ctrl-input-bet");
 
         let _ = stop_tx.send(());
         srv.abort();
@@ -7226,19 +7451,19 @@ fl3aukUsDUlz4BDDoj2g6JyJDxOk7K+tjPVEVJYbYlXH5M//eRWpibdk\n\
             buf.extend_from_slice(&(data.len() as u32).to_le_bytes());
             buf.extend_from_slice(data);
         };
-        push_frame(&mut raw_http_frames, 0x10, 1, b"EXT_AUDIO_OPUS");
+        push_frame(&mut raw_http_frames, 0x10, 1, b"\x7FEXT_AUDIO_OPUS");
         push_frame(&mut raw_http_frames, 0x80, 2, b"HOP_BY_HOP_HINT_SKIP_ME");
         push_frame(&mut raw_http_frames, 0xFE, 3, b"VENDOR_ADVISORY_SKIP_ME");
-        push_frame(&mut raw_http_frames, 0x7F, 4, b"EXT_CLIPBOARD_CHUNK");
+        push_frame(&mut raw_http_frames, 0x7F, 4, b"\x7FEXT_CLIPBOARD_CHUNK");
         let decoded = http_relay::decode_uplink_frames(&raw_http_frames)
             .expect("decode_uplink_frames must not fail with 400 on extension/advisory kinds");
         assert_eq!(decoded.len(), 2);
         match &decoded[0] {
-            Message::Binary(b) => assert_eq!(b.as_ref(), b"EXT_AUDIO_OPUS"),
+            Message::Binary(b) => assert_eq!(b.as_ref(), b"\x7FEXT_AUDIO_OPUS"),
             other => panic!("expected Binary for 0x10, got {other:?}"),
         }
         match &decoded[1] {
-            Message::Binary(b) => assert_eq!(b.as_ref(), b"EXT_CLIPBOARD_CHUNK"),
+            Message::Binary(b) => assert_eq!(b.as_ref(), b"\x7FEXT_CLIPBOARD_CHUNK"),
             other => panic!("expected Binary for 0x7F, got {other:?}"),
         }
 
@@ -7327,7 +7552,7 @@ fl3aukUsDUlz4BDDoj2g6JyJDxOk7K+tjPVEVJYbYlXH5M//eRWpibdk\n\
         .unwrap();
 
         audio_ctrl
-            .write_all(&encode_client_binary_frame(b"OPUS_AUDIO_PKT"))
+            .write_all(&encode_client_binary_frame(b"\x7FOPUS_AUDIO_PK"))
             .await
             .unwrap();
         let mut tmp = [0u8; 64];
@@ -7335,7 +7560,7 @@ fl3aukUsDUlz4BDDoj2g6JyJDxOk7K+tjPVEVJYbYlXH5M//eRWpibdk\n\
             let n = audio_host.read(&mut tmp).await.unwrap();
             audio_buf.extend_from_slice(&tmp[..n]);
         }
-        assert_eq!(&audio_buf[2..16], b"OPUS_AUDIO_PKT");
+        assert_eq!(&audio_buf[2..16], b"\x7FOPUS_AUDIO_PK");
 
         // Verify shared root meter tracked the 14-byte `__audio` frame under `root_sid`!
         let root_meter = state.get_or_create_meter(root_sid, 0);
@@ -8208,6 +8433,36 @@ fl3aukUsDUlz4BDDoj2g6JyJDxOk7K+tjPVEVJYbYlXH5M//eRWpibdk\n\
         assert!(is_forbidden_non_full_krp_frame(
             b"\r{\"id\":2,\"method\":\"ping\"}"
         ));
+        // Strict KRP-E2EE whitelist ALSO blocks SOCKS5, TLS-in-WS, HTTP CONNECT, SSH, and malformed 0x7E
+        assert!(!is_forbidden_non_full_krp_frame(&[0x7E, 0x02, 0xBB]));
+        assert!(!is_forbidden_non_full_krp_frame(&[0x7E, 0x11, 0xCC]));
+        assert!(!is_forbidden_non_full_krp_frame(&[0x7E, 0x12, 0xDD]));
+        assert!(is_forbidden_non_full_krp_frame(&[0x7E]));
+        assert!(is_forbidden_non_full_krp_frame(&[0x7E, 0x99, 0xAA]));
+        assert!(is_forbidden_non_full_krp_frame(&[0x7Eu8; 65]));
+        assert!(is_forbidden_non_full_krp_frame(&[0x05, 0x01, 0x00])); // SOCKS5
+        assert!(is_forbidden_non_full_krp_frame(&[0x16, 0x03, 0x01, 0x02, 0x00])); // TLS ClientHello
+        assert!(is_forbidden_non_full_krp_frame(b"CONNECT target.example:443 HTTP/1.1\r\n\r\n"));
+        assert!(is_forbidden_non_full_krp_frame(b"SSH-2.0-OpenSSH_9.6\r\n"));
+        assert!(is_forbidden_non_full_krp_frame(b"{\"arbitrary\":\"c2_json\"}"));
+
+        // KIND_TEXT on KRP-HTTP uplink is unconditionally rejected
+        let mut http_text = Vec::new();
+        http_text.push(http_relay::KIND_TEXT);
+        http_text.extend_from_slice(&0u64.to_le_bytes());
+        http_text.extend_from_slice(&(5u32).to_le_bytes());
+        http_text.extend_from_slice(b"hello");
+        assert!(http_relay::decode_uplink_frames(&http_text).is_err());
+
+        // Orphan substream admission requires primary registration first
+        let st = RelayState::try_new(RelayConfig {
+            access_key: Some(generate_access_key()),
+            ..RelayConfig::default()
+        })
+        .unwrap();
+        assert!(!st.has_registered_primary_session("room-orphan-check"));
+        st.mark_primary_registered("room-orphan-check");
+        assert!(st.has_registered_primary_session("room-orphan-check"));
     }
 
     #[tokio::test]
