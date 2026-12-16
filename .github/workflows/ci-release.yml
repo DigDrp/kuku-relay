@@ -138,7 +138,7 @@ jobs:
           cp prebuilt/kuku-relay-linux-aarch64 docker-ctx/linux/arm64/kuku-relay
           chmod 0755 docker-ctx/linux/amd64/kuku-relay docker-ctx/linux/arm64/kuku-relay
           cat > docker-ctx/Dockerfile <<'EOF'
-          FROM debian:bookworm-slim
+          FROM mirror.gcr.io/library/debian:bookworm-slim
           ARG TARGETPLATFORM
           RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
               && rm -rf /var/lib/apt/lists/* \
@@ -177,6 +177,9 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - uses: docker/setup-buildx-action@v3
+        with:
+          driver-opts: |
+            image=mirror.gcr.io/moby/buildkit:buildx-stable-1
       - uses: docker/metadata-action@v5
         id: meta
         with:
@@ -332,16 +335,152 @@ jobs:
       contents: read
       packages: write
     steps:
+      - uses: actions/checkout@v4
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Inspect, retag & verify ghcr.io/kukuvm/kuku-relay:latest
+      - name: Resolve target_tag & check GHCR manifest
+        id: check-manifest
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_ACTOR: ${{ github.actor }}
           INPUT_TAG: ${{ inputs.target_tag }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64, json, os, re, urllib.error, urllib.request
+
+          gh_actor = os.environ["GH_ACTOR"].strip()
+          gh_token = os.environ["GH_TOKEN"].strip()
+          target_tag = os.environ.get("INPUT_TAG", "").strip()
+          if not target_tag:
+              rel_req = urllib.request.Request(
+                  "https://api.github.com/repos/kukuvm/kuku-relay/releases/latest",
+                  headers={
+                      "Authorization": f"Bearer {gh_token}",
+                      "Accept": "application/vnd.github+json",
+                  },
+              )
+              with urllib.request.urlopen(rel_req, timeout=30) as resp:
+                  target_tag = json.loads(resp.read().decode())["tag_name"].strip()
+
+          if not re.fullmatch(r"v[0-9]+(\.[0-9]+)+", target_tag):
+              raise SystemExit(f"Invalid target_tag: {target_tag!r}")
+
+          accept = ", ".join([
+              "application/vnd.oci.image.index.v1+json",
+              "application/vnd.docker.distribution.manifest.list.v2+json",
+              "application/vnd.oci.image.manifest.v1+json",
+              "application/vnd.docker.distribution.manifest.v2+json",
+          ])
+          basic = base64.b64encode(f"{gh_actor}:{gh_token}".encode()).decode()
+          tok_req = urllib.request.Request(
+              "https://ghcr.io/token?service=ghcr.io&scope=repository:kukuvm/kuku-relay:pull",
+              headers={"Authorization": f"Basic {basic}"},
+          )
+          with urllib.request.urlopen(tok_req, timeout=30) as resp:
+              bearer = json.loads(resp.read().decode())["token"]
+
+          needs_build = True
+          req = urllib.request.Request(
+              f"https://ghcr.io/v2/kukuvm/kuku-relay/manifests/{target_tag}",
+              headers={"Authorization": f"Bearer {bearer}", "Accept": accept},
+          )
+          try:
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  idx = json.loads(resp.read().decode("utf-8"))
+                  plats = {
+                      f"{m.get('platform', {}).get('os')}/{m.get('platform', {}).get('architecture')}"
+                      for m in idx.get("manifests", [])
+                      if isinstance(m, dict)
+                  }
+                  if {"linux/amd64", "linux/arm64"}.issubset(plats):
+                      needs_build = False
+          except urllib.error.HTTPError:
+              needs_build = True
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"target_tag={target_tag}\n")
+              fh.write(f"needs_build={'true' if needs_build else 'false'}\n")
+          print(f"[CHECK] target_tag={target_tag} needs_build={needs_build}")
+          PY
+      - name: Download verified Linux release binaries & stage Dockerfile
+        if: steps.check-manifest.outputs.needs_build == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_TAG: ${{ steps.check-manifest.outputs.target_tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p prebuilt docker-ctx/linux/amd64 docker-ctx/linux/arm64
+          gh release download "$TARGET_TAG" -R "${{ github.repository }}" \
+            -p "kuku-relay-linux-x86_64" \
+            -p "kuku-relay-linux-x86_64.sha256" \
+            -p "kuku-relay-linux-aarch64" \
+            -p "kuku-relay-linux-aarch64.sha256" \
+            -D prebuilt
+          (cd prebuilt && sha256sum -c kuku-relay-linux-x86_64.sha256 && sha256sum -c kuku-relay-linux-aarch64.sha256)
+          chmod 0755 prebuilt/kuku-relay-linux-x86_64 prebuilt/kuku-relay-linux-aarch64
+          got_bin_ver="$(./prebuilt/kuku-relay-linux-x86_64 --version | tr -d '\r' | xargs)"
+          expected_bin_ver="kuku-relay ${TARGET_TAG#v}"
+          if [ "$got_bin_ver" != "$expected_bin_ver" ]; then
+            echo "ERROR: prebuilt binary --version '${got_bin_ver}' != expected '${expected_bin_ver}'" >&2
+            exit 1
+          fi
+          cp prebuilt/kuku-relay-linux-x86_64 docker-ctx/linux/amd64/kuku-relay
+          cp prebuilt/kuku-relay-linux-aarch64 docker-ctx/linux/arm64/kuku-relay
+          chmod 0755 docker-ctx/linux/amd64/kuku-relay docker-ctx/linux/arm64/kuku-relay
+          cat > docker-ctx/Dockerfile <<'EOF'
+          FROM mirror.gcr.io/library/debian:bookworm-slim
+          ARG TARGETPLATFORM
+          RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
+              && rm -rf /var/lib/apt/lists/* \
+              && useradd --system --home /app --create-home kuku \
+              && mkdir -p /data /certs /opt/kuku-relay/bin \
+              && chown -R kuku:kuku /data /certs /opt/kuku-relay/bin \
+              && chmod 0750 /data /certs /opt/kuku-relay/bin
+          WORKDIR /app
+          COPY --chown=kuku:kuku ${TARGETPLATFORM}/kuku-relay /opt/kuku-relay/bin/kuku-relay
+          RUN chmod 0755 /opt/kuku-relay/bin/kuku-relay \
+              && ln -sfn /opt/kuku-relay/bin/kuku-relay /usr/local/bin/kuku-relay
+          USER kuku
+          ENV RELAY_HOST=0.0.0.0 \
+              RELAY_PORT=17690 \
+              RELAY_PUBLIC_IP= \
+              RELAY_MODE= \
+              RELAY_AUTO_UPDATE= \
+              KUKU_RELAY_KEY= \
+              KUKU_RELAY_PUBKEY= \
+              KUKU_ENROLL_TOKEN= \
+              KUKU_CLOUD_URL= \
+              RELAY_STATE_FILE= \
+              RELAY_TLS_CERT_DIR= \
+              RELAY_TLS_CERT= \
+              RELAY_TLS_KEY=
+          EXPOSE 17690/tcp 17690/udp
+          HEALTHCHECK --interval=15s --timeout=5s --start-period=5s --retries=3 \
+              CMD curl -fsS "http://127.0.0.1:${RELAY_PORT:-17690}/healthz" || exit 1
+          ENTRYPOINT ["/opt/kuku-relay/bin/kuku-relay"]
+          EOF
+      - uses: docker/setup-buildx-action@v3
+        if: steps.check-manifest.outputs.needs_build == 'true'
+        with:
+          driver-opts: |
+            image=mirror.gcr.io/moby/buildkit:buildx-stable-1
+      - uses: docker/build-push-action@v6
+        if: steps.check-manifest.outputs.needs_build == 'true'
+        with:
+          context: docker-ctx
+          push: true
+          platforms: linux/amd64,linux/arm64
+          tags: ghcr.io/kukuvm/kuku-relay:${{ steps.check-manifest.outputs.target_tag }}
+          labels: org.opencontainers.image.source=https://github.com/kukuvm/kuku-relay
+      - name: Inspect, retag & verify ghcr.io/kukuvm/kuku-relay:latest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_ACTOR: ${{ github.actor }}
+          INPUT_TAG: ${{ steps.check-manifest.outputs.target_tag }}
         run: |
           set -euo pipefail
           RESOLVED_TAG="$(python3 - <<'PY'
