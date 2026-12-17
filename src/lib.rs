@@ -174,7 +174,8 @@ pub(crate) enum RelayEndpoint {
     Http(Arc<http_relay::HttpRelayTunnelHub>),
 }
 
-type PendingPeerBundle = (RelayEndpoint, String, u64, u32);
+type PendingBridgeLease = Option<(watch::Receiver<bool>, PrimaryBridgeGuard)>;
+type PendingPeerBundle = (RelayEndpoint, String, u64, u32, PendingBridgeLease);
 
 struct PendingSession {
     host_slot: Option<(oneshot::Sender<PendingPeerBundle>, String, u64, u32)>,
@@ -374,6 +375,8 @@ pub struct PeersListResponse {
     pub peers: Vec<PeerSummary>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub observed_ip: String,
+    #[serde(default)]
+    pub discovery_disabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -471,7 +474,58 @@ struct PrimarySubstreamGroup {
     cancel_tx: watch::Sender<bool>,
     last_active_ms: u64,
     primary_alive: bool,
+    active_bridges: usize,
     substream_sids: HashSet<String>,
+}
+
+struct PrimaryBridgeGuard {
+    state: Arc<RelayState>,
+    base_sid: String,
+    completed: bool,
+}
+
+impl PrimaryBridgeGuard {
+    fn disarm(mut self) {
+        self.completed = true;
+        let cancel_sidx = hash_shard(&self.base_sid, SESSION_SHARDS);
+        if let Ok(mut g) = self.state.substream_cancel_shards[cancel_sidx].write()
+            && let Some(grp) = g.get_mut(&self.base_sid)
+        {
+            grp.active_bridges = grp.active_bridges.saturating_sub(1);
+        }
+    }
+
+    async fn finish(mut self, force_cleanup: bool) {
+        self.completed = true;
+        if let Some(grp_opt) = self
+            .state
+            .release_primary_bridge_and_take_if_done(&self.base_sid, force_cleanup)
+        {
+            self.state
+                .sweep_primary_substreams(&self.base_sid, grp_opt)
+                .await;
+        }
+    }
+}
+
+impl Drop for PrimaryBridgeGuard {
+    fn drop(&mut self) {
+        if !self.completed
+            && let Some(grp_opt) = self
+                .state
+                .release_primary_bridge_and_take_if_done(&self.base_sid, false)
+        {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let st = Arc::clone(&self.state);
+                let sid = self.base_sid.clone();
+                handle.spawn(async move {
+                    st.sweep_primary_substreams(&sid, grp_opt).await;
+                });
+            } else if let Some(grp) = grp_opt {
+                let _ = grp.cancel_tx.send(true);
+            }
+        }
+    }
 }
 
 struct UdpSessionPair {
@@ -1023,6 +1077,7 @@ impl RelayState {
                 cancel_tx: watch::channel(false).0,
                 last_active_ms: now,
                 primary_alive: true,
+                active_bridges: 0,
                 substream_sids: HashSet::new(),
             });
         grp.primary_alive = true;
@@ -1034,11 +1089,17 @@ impl RelayState {
         self.substream_cancel_shards[sidx]
             .read()
             .ok()
-            .and_then(|g| g.get(primary_sid).map(|grp| grp.primary_alive))
+            .and_then(|g| {
+                g.get(primary_sid)
+                    .map(|grp| grp.primary_alive || grp.active_bridges > 0)
+            })
             .unwrap_or(false)
     }
 
-    fn ensure_primary_shutdown_token(&self, primary_sid: &str) -> Option<watch::Receiver<bool>> {
+    fn begin_primary_bridge(
+        self: &Arc<Self>,
+        primary_sid: &str,
+    ) -> Option<(watch::Receiver<bool>, PrimaryBridgeGuard)> {
         let sidx = hash_shard(primary_sid, SESSION_SHARDS);
         let now = now_epoch_ms();
         let mut g = self.substream_cancel_shards[sidx].write().ok()?;
@@ -1048,11 +1109,52 @@ impl RelayState {
                 cancel_tx: watch::channel(false).0,
                 last_active_ms: now,
                 primary_alive: true,
+                active_bridges: 0,
                 substream_sids: HashSet::new(),
             });
         grp.primary_alive = true;
+        grp.active_bridges = grp.active_bridges.saturating_add(1);
         grp.last_active_ms = now;
-        Some(grp.cancel_tx.subscribe())
+        Some((
+            grp.cancel_tx.subscribe(),
+            PrimaryBridgeGuard {
+                state: Arc::clone(self),
+                base_sid: primary_sid.to_owned(),
+                completed: false,
+            },
+        ))
+    }
+
+    fn release_primary_bridge_and_take_if_done(
+        &self,
+        primary_sid: &str,
+        force_cleanup: bool,
+    ) -> Option<Option<PrimarySubstreamGroup>> {
+        let sidx = hash_shard(primary_sid, SESSION_SHARDS);
+        let mut g = self.substream_cancel_shards[sidx].write().ok()?;
+        if let Some(grp) = g.get_mut(primary_sid) {
+            grp.active_bridges = grp.active_bridges.saturating_sub(1);
+            grp.last_active_ms = now_epoch_ms();
+            if force_cleanup || grp.active_bridges == 0 {
+                Some(g.remove(primary_sid))
+            } else {
+                None
+            }
+        } else if force_cleanup {
+            Some(None)
+        } else {
+            None
+        }
+    }
+
+    fn take_inactive_primary_group(&self, primary_sid: &str) -> Option<PrimarySubstreamGroup> {
+        let cancel_sidx = hash_shard(primary_sid, SESSION_SHARDS);
+        let mut g = self.substream_cancel_shards[cancel_sidx].write().ok()?;
+        if g.get(primary_sid).is_some_and(|grp| grp.active_bridges == 0) {
+            g.remove(primary_sid)
+        } else {
+            None
+        }
     }
 
     pub(crate) fn try_register_substream(&self, base_sid: &str, full_substream_sid: &str) -> bool {
@@ -1064,6 +1166,7 @@ impl RelayState {
         if g.len() >= 8192 {
             g.retain(|_, grp| {
                 grp.primary_alive
+                    || grp.active_bridges > 0
                     || grp.cancel_tx.receiver_count() > 0
                     || now.saturating_sub(grp.last_active_ms) < PENDING_SESSION_TTL_MS
             });
@@ -1074,6 +1177,7 @@ impl RelayState {
                 cancel_tx: watch::channel(false).0,
                 last_active_ms: now,
                 primary_alive: false,
+                active_bridges: 0,
                 substream_sids: HashSet::new(),
             });
         grp.last_active_ms = now;
@@ -1097,10 +1201,35 @@ impl RelayState {
                 cancel_tx: watch::channel(false).0,
                 last_active_ms: now,
                 primary_alive: false,
+                active_bridges: 0,
                 substream_sids: HashSet::new(),
             });
         grp.last_active_ms = now;
         Some(grp.cancel_tx.subscribe())
+    }
+
+    async fn cleanup_unpaired_waiter(&self, session_id: &str, base_sid: &str, is_media_lane: bool) {
+        let sidx = hash_shard(session_id, SESSION_SHARDS);
+        let removed_inactive_group = {
+            let mut g = self.session_shards[sidx].lock().await;
+            let mut queue_empty = true;
+            if let Some(q) = g.get_mut(session_id) {
+                q.retain(PendingSession::is_live);
+                if q.is_empty() {
+                    g.remove(session_id);
+                } else {
+                    queue_empty = false;
+                }
+            }
+            if !is_media_lane && queue_empty {
+                self.take_inactive_primary_group(base_sid)
+            } else {
+                None
+            }
+        };
+        if let Some(grp) = removed_inactive_group {
+            self.sweep_primary_substreams(base_sid, Some(grp)).await;
+        }
     }
 
     async fn cleanup_primary_session_substreams(&self, primary_sid: &str) {
@@ -1109,6 +1238,14 @@ impl RelayState {
             .write()
             .ok()
             .and_then(|mut g| g.remove(primary_sid));
+        self.sweep_primary_substreams(primary_sid, grp_opt).await;
+    }
+
+    async fn sweep_primary_substreams(
+        &self,
+        primary_sid: &str,
+        grp_opt: Option<PrimarySubstreamGroup>,
+    ) {
         let mut sub_set: HashSet<String> = HashSet::with_capacity(40);
         if let Some(grp) = grp_opt {
             let _ = grp.cancel_tx.send(true);
@@ -1207,6 +1344,7 @@ fn spawn_maintenance_sweeper(state: Arc<RelayState>) {
                 {
                     g.retain(|_, grp| {
                         grp.primary_alive
+                            || grp.active_bridges > 0
                             || grp.cancel_tx.receiver_count() > 0
                             || now.saturating_sub(grp.last_active_ms) < PENDING_SESSION_TTL_MS
                     });
@@ -4070,24 +4208,10 @@ async fn api_peers(
     if let Some(resp) = verify_access_key_guarded(&state, &headers, &q.token, &observed_ip).await {
         return resp;
     }
-    let now = now_epoch_ms();
-    let mut list = Vec::new();
-    for shard in &state.peer_shards {
-        let peers = shard.lock().await;
-        for p in peers.values() {
-            if now.saturating_sub(p.last_seen_ms) < PEER_TTL_MS {
-                list.push(p.clone());
-            }
-        }
-    }
-    list.sort_by(|a, b| {
-        a.display_name
-            .cmp(&b.display_name)
-            .then(a.device_id.cmp(&b.device_id))
-    });
     Json(PeersListResponse {
-        peers: list,
+        peers: Vec::new(),
         observed_ip,
+        discovery_disabled: true,
     })
     .into_response()
 }
@@ -4548,9 +4672,9 @@ fn host_join_timeout_close_frame() -> axum::extract::ws::CloseFrame {
 async fn wait_controller_for_host_join(
     socket: RelayEndpoint,
     mut rx: oneshot::Receiver<PendingPeerBundle>,
+    wait_timeout: Duration,
 ) -> Option<(PendingPeerBundle, RelayEndpoint)> {
-    let deadline =
-        tokio::time::Instant::now() + Duration::from_millis(CONTROLLER_HOST_JOIN_TIMEOUT_MS);
+    let deadline = tokio::time::Instant::now() + wait_timeout;
     match socket {
         RelayEndpoint::Ws(mut ws) => {
             let mut early = VecDeque::new();
@@ -4683,6 +4807,32 @@ pub(crate) async fn handle_relay_pair(
     max_bytes_grant: u64,
     ticket_max_kbps: u32,
 ) {
+    handle_relay_pair_with_timeouts(
+        socket,
+        state,
+        session_id,
+        role,
+        peer_token,
+        max_bytes_grant,
+        ticket_max_kbps,
+        Duration::from_secs(90),
+        Duration::from_millis(CONTROLLER_HOST_JOIN_TIMEOUT_MS),
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_relay_pair_with_timeouts(
+    socket: RelayEndpoint,
+    state: Arc<RelayState>,
+    session_id: String,
+    role: String,
+    peer_token: String,
+    max_bytes_grant: u64,
+    ticket_max_kbps: u32,
+    host_wait_timeout: Duration,
+    ctrl_wait_timeout: Duration,
+) {
     let (base_sid_str, sub_tag_opt) = split_substream_sid(&session_id);
     let is_media_lane_early = sub_tag_opt.is_some();
     let base_sid_owned = base_sid_str.to_owned();
@@ -4698,12 +4848,37 @@ pub(crate) async fn handle_relay_pair(
                         break;
                     };
                     if let Some((host_tx, _htok, _hgrant, _hkbps)) = entry.host_slot.take()
-                        && let Some(ctrl_bundle) = sock_opt.take()
+                        && let Some((ctrl_sock, ctrl_tok, ctrl_grant, ctrl_kbps)) = sock_opt.take()
                     {
-                        match host_tx.send(ctrl_bundle) {
+                        let bridge_lease = if !is_media_lane_early {
+                            state.begin_primary_bridge(&base_sid_owned)
+                        } else {
+                            None
+                        };
+                        match host_tx.send((
+                            ctrl_sock,
+                            ctrl_tok,
+                            ctrl_grant,
+                            ctrl_kbps,
+                            bridge_lease,
+                        )) {
                             Ok(()) => break,
-                            Err(returned) => {
-                                sock_opt = Some(returned);
+                            Err((
+                                returned_sock,
+                                returned_tok,
+                                returned_grant,
+                                returned_kbps,
+                                returned_lease,
+                            )) => {
+                                if let Some((_, guard)) = returned_lease {
+                                    guard.disarm();
+                                }
+                                sock_opt = Some((
+                                    returned_sock,
+                                    returned_tok,
+                                    returned_grant,
+                                    returned_kbps,
+                                ));
                             }
                         }
                     }
@@ -4721,36 +4896,34 @@ pub(crate) async fn handle_relay_pair(
                     }
                     return;
                 }
+                if !is_media_lane_early {
+                    state.mark_primary_registered(&base_sid_owned);
+                }
                 q.push_back(PendingSession {
                     host_slot: None,
                     controller_slot: Some(tx),
                     created_at_ms: now,
                 });
                 drop(guard);
-                let res = wait_controller_for_host_join(ctrl_sock, rx).await.map(
-                    |((host_ws, host_tok, host_grant, host_kbps), ready_ctrl_ws)| {
-                        (
-                            host_ws,
-                            ready_ctrl_ws,
-                            host_tok,
-                            ctrl_tok,
-                            host_grant.max(ctrl_grant),
-                            merge_ticket_max_kbps(host_kbps, ctrl_kbps),
-                        )
-                    },
-                );
+                let res = wait_controller_for_host_join(ctrl_sock, rx, ctrl_wait_timeout)
+                    .await
+                    .map(
+                        |((host_ws, host_tok, host_grant, host_kbps, bridge_lease), ready_ctrl_ws)| {
+                            (
+                                host_ws,
+                                ready_ctrl_ws,
+                                host_tok,
+                                ctrl_tok,
+                                host_grant.max(ctrl_grant),
+                                merge_ticket_max_kbps(host_kbps, ctrl_kbps),
+                                bridge_lease,
+                            )
+                        },
+                    );
                 if res.is_none() {
-                    let mut g = state.session_shards[sidx].lock().await;
-                    if let Some(q) = g.get_mut(&session_id) {
-                        q.retain(PendingSession::is_live);
-                        if q.is_empty() {
-                            g.remove(&session_id);
-                        }
-                    }
-                    drop(g);
-                    if !is_media_lane_early {
-                        state.cleanup_primary_session_substreams(&base_sid_owned).await;
-                    }
+                    state
+                        .cleanup_unpaired_waiter(&session_id, &base_sid_owned, is_media_lane_early)
+                        .await;
                 }
                 res
             } else {
@@ -4764,12 +4937,37 @@ pub(crate) async fn handle_relay_pair(
                         break;
                     };
                     if let Some(ctrl_tx) = entry.controller_slot.take()
-                        && let Some(host_bundle) = host_opt.take()
+                        && let Some((host_sock, host_tok, host_grant, host_kbps)) = host_opt.take()
                     {
-                        match ctrl_tx.send(host_bundle) {
+                        let bridge_lease = if !is_media_lane_early {
+                            state.begin_primary_bridge(&base_sid_owned)
+                        } else {
+                            None
+                        };
+                        match ctrl_tx.send((
+                            host_sock,
+                            host_tok,
+                            host_grant,
+                            host_kbps,
+                            bridge_lease,
+                        )) {
                             Ok(()) => break,
-                            Err(returned) => {
-                                host_opt = Some(returned);
+                            Err((
+                                returned_sock,
+                                returned_tok,
+                                returned_grant,
+                                returned_kbps,
+                                returned_lease,
+                            )) => {
+                                if let Some((_, guard)) = returned_lease {
+                                    guard.disarm();
+                                }
+                                host_opt = Some((
+                                    returned_sock,
+                                    returned_tok,
+                                    returned_grant,
+                                    returned_kbps,
+                                ));
                             }
                         }
                     }
@@ -4787,35 +4985,36 @@ pub(crate) async fn handle_relay_pair(
                     }
                     return;
                 }
+                if !is_media_lane_early {
+                    state.mark_primary_registered(&base_sid_owned);
+                }
                 q.push_back(PendingSession {
                     host_slot: Some((tx, host_tok.clone(), host_grant, host_kbps)),
                     controller_slot: None,
                     created_at_ms: now,
                 });
                 drop(guard);
-                let res = match tokio::time::timeout(Duration::from_secs(90), rx).await {
-                    Ok(Ok((ctrl_ws, ctrl_tok, ctrl_grant, ctrl_kbps))) => Some((
+                let res = match tokio::time::timeout(host_wait_timeout, rx).await {
+                    Ok(Ok((ctrl_ws, ctrl_tok, ctrl_grant, ctrl_kbps, bridge_lease))) => Some((
                         host_sock,
                         ctrl_ws,
                         host_tok,
                         ctrl_tok,
                         host_grant.max(ctrl_grant),
                         merge_ticket_max_kbps(host_kbps, ctrl_kbps),
+                        bridge_lease,
                     )),
-                    _ => None,
+                    _ => {
+                        if let RelayEndpoint::Http(ref hub) = host_sock {
+                            hub.mark_peer_closed();
+                        }
+                        None
+                    }
                 };
                 if res.is_none() {
-                    let mut g = state.session_shards[sidx].lock().await;
-                    if let Some(q) = g.get_mut(&session_id) {
-                        q.retain(PendingSession::is_live);
-                        if q.is_empty() {
-                            g.remove(&session_id);
-                        }
-                    }
-                    drop(g);
-                    if !is_media_lane_early {
-                        state.cleanup_primary_session_substreams(&base_sid_owned).await;
-                    }
+                    state
+                        .cleanup_unpaired_waiter(&session_id, &base_sid_owned, is_media_lane_early)
+                        .await;
                 }
                 res
             } else {
@@ -4824,7 +5023,9 @@ pub(crate) async fn handle_relay_pair(
         }
     };
 
-    let Some((host_ws, ctrl_ws, host_tok, ctrl_tok, grant_bytes, eff_kbps)) = peer_opt else {
+    let Some((host_ws, ctrl_ws, host_tok, ctrl_tok, grant_bytes, eff_kbps, bridge_lease)) =
+        peer_opt
+    else {
         return;
     };
 
@@ -4837,6 +5038,7 @@ pub(crate) async fn handle_relay_pair(
         &ctrl_tok,
         grant_bytes,
         eff_kbps,
+        bridge_lease,
     )
     .await;
 }
@@ -5247,6 +5449,7 @@ async fn bridge_two_peers(
     ctrl_tok: &str,
     max_bytes_grant: u64,
     ticket_max_kbps: u32,
+    bridge_lease: PendingBridgeLease,
 ) {
     let (base_sid, sub_tag) = split_substream_sid(session_id);
     let is_media_lane = sub_tag.is_some();
@@ -5260,10 +5463,14 @@ async fn bridge_two_peers(
         MeterPipeGuard(Arc::clone(m))
     });
 
-    let mut cancel_rx_opt = if is_media_lane {
-        state.subscribe_substream_shutdown(base_sid)
+    let (mut cancel_rx_opt, primary_bridge_guard) = if is_media_lane {
+        drop(bridge_lease);
+        (state.subscribe_substream_shutdown(base_sid), None)
     } else {
-        state.ensure_primary_shutdown_token(session_id)
+        match bridge_lease.or_else(|| state.begin_primary_bridge(session_id)) {
+            Some((rx, guard)) => (Some(rx), Some(guard)),
+            None => (None, None),
+        }
     };
     let _active_guard = if !is_media_lane {
         state.active_sessions.fetch_add(1, Ordering::Relaxed);
@@ -5387,7 +5594,11 @@ async fn bridge_two_peers(
         if let Ok(mut ug) = state.udp_shards[udp_sidx].write() {
             ug.remove(&udp_sid);
         }
-        state.cleanup_primary_session_substreams(base_sid).await;
+        if let Some(guard) = primary_bridge_guard {
+            guard.finish(forbidden_e2ee_hit).await;
+        } else {
+            state.cleanup_primary_session_substreams(base_sid).await;
+        }
         if let (Some(contrib), Some(meter)) = (state.config.contributed.clone(), meter_opt) {
             let sidx = hash_shard(base_sid, SESSION_SHARDS);
             if let Ok(mut wg) = state.meter_shards[sidx].write() {
@@ -7199,7 +7410,27 @@ fl3aukUsDUlz4BDDoj2g6JyJDxOk7K+tjPVEVJYbYlXH5M//eRWpibdk\n\
         .await;
         assert_eq!(st_peers, 200);
         let peers_val: serde_json::Value = serde_json::from_str(&peers_body).unwrap();
-        let peer0 = &peers_val["peers"][0];
+        assert_eq!(peers_val["discovery_disabled"], true);
+        assert_eq!(peers_val["peers"], serde_json::json!([]));
+
+        // Targeted 1-to-1 lookup via `POST /v1/self-hosted/punch` preserves extension clamping & stripped reserved keys
+        let (st_lookup, lookup_body) = http_request(
+            port,
+            "POST",
+            &format!("/v1/self-hosted/punch?token={secret}"),
+            Some(
+                &serde_json::json!({
+                    "target": "812-345-678",
+                    "controller_device_id": "ctrl-ext-lookup",
+                    "controller_addrs": []
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(st_lookup, 200);
+        let lookup_val: serde_json::Value = serde_json::from_str(&lookup_body).unwrap();
+        let peer0 = &lookup_val["peer"];
         assert_eq!(peer0["device_id"], "host-ext-quic-1");
         assert_eq!(peer0["online"], true, "authoritative `online` must not be shadowed");
         assert!(peer0.get("token").is_none(), "reserved `token` must be stripped");
@@ -8678,6 +8909,202 @@ fl3aukUsDUlz4BDDoj2g6JyJDxOk7K+tjPVEVJYbYlXH5M//eRWpibdk\n\
         assert!(restored.lan_addrs.contains(&"192.168.1.51:17590".to_string()));
         assert!(restored.wan_addrs.contains(&"203.0.113.10:17590".to_string()));
 
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn standby_unpaired_waiter_timeout_and_disconnect_never_kill_active_primary_session_or_substreams()
+    {
+        let secret = "standby-90s-regression-key";
+        let state = RelayState::try_new(RelayConfig {
+            access_key: Some(secret.into()),
+            ..RelayConfig::default()
+        })
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = build_router(Arc::clone(&state));
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let room = "standby-room-live";
+        // 1. Pair live primary session (H1 <-> C1) + active media substream (`__media_0`)
+        let (mut prim_host, _) = ws_connect(
+            port,
+            &format!("/v1/relay/{room}?role=host&token={secret}"),
+        )
+        .await
+        .unwrap();
+        let (mut prim_ctrl, mut prim_ctrl_buf) = ws_connect(
+            port,
+            &format!("/v1/relay/{room}?role=controller&token={secret}"),
+        )
+        .await
+        .unwrap();
+        let (mut media_host, _) = ws_connect(
+            port,
+            &format!("/v1/relay/{room}__media_0?role=host&token={secret}"),
+        )
+        .await
+        .unwrap();
+        let (mut media_ctrl, mut media_ctrl_buf) = ws_connect(
+            port,
+            &format!("/v1/relay/{room}__media_0?role=controller&token={secret}"),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(state.active_sessions.load(Ordering::Relaxed), 1);
+
+        // 2. Simulate standby warm host (H2) sitting unpaired on the same static room until timeout
+        let standby_host_hub = Arc::new(http_relay::HttpRelayTunnelHub::new(secret));
+        handle_relay_pair_with_timeouts(
+            RelayEndpoint::Http(Arc::clone(&standby_host_hub)),
+            Arc::clone(&state),
+            room.to_owned(),
+            "host".to_owned(),
+            secret.to_owned(),
+            0,
+            0,
+            Duration::from_millis(60),
+            Duration::from_millis(60),
+        )
+        .await;
+        assert!(
+            standby_host_hub.is_closed(),
+            "timed-out unpaired standby hub itself should close"
+        );
+
+        // 3. Simulate unpaired controller (C2) timing out and another unpaired controller (C3) dropping early
+        let unpaired_ctrl_hub = Arc::new(http_relay::HttpRelayTunnelHub::new(secret));
+        handle_relay_pair_with_timeouts(
+            RelayEndpoint::Http(Arc::clone(&unpaired_ctrl_hub)),
+            Arc::clone(&state),
+            room.to_owned(),
+            "controller".to_owned(),
+            secret.to_owned(),
+            0,
+            0,
+            Duration::from_millis(60),
+            Duration::from_millis(60),
+        )
+        .await;
+        assert!(unpaired_ctrl_hub.is_closed());
+
+        let (c3_ws, _) = ws_connect(
+            port,
+            &format!("/v1/relay/{room}?role=controller&token={secret}"),
+        )
+        .await
+        .unwrap();
+        drop(c3_ws);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        // Live primary session and `__media_0` substream MUST still be intact and forwarding!
+        assert_eq!(state.active_sessions.load(Ordering::Relaxed), 1);
+        assert!(state.has_registered_primary_session(room));
+        {
+            let sidx = hash_shard(room, SESSION_SHARDS);
+            let sg = state.session_shards[sidx].lock().await;
+            assert!(
+                !sg.contains_key(room),
+                "timed-out/disconnected unpaired slots must be swept from session_shards"
+            );
+        }
+
+        let prim_payload = [0x7Fu8, 0x01, 0x02, 0x03, 0x04, 0x05];
+        prim_host
+            .write_all(&encode_client_binary_frame(&prim_payload))
+            .await
+            .unwrap();
+        let mut tmp = [0u8; 64];
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline
+            && !prim_ctrl_buf.windows(prim_payload.len()).any(|w| w == prim_payload)
+        {
+            let n = tokio::time::timeout(Duration::from_millis(300), prim_ctrl.read(&mut tmp))
+                .await
+                .expect("primary controller must still receive frames after standby timeout")
+                .unwrap();
+            assert!(n > 0, "primary controller stream must not EOF after standby timeout");
+            prim_ctrl_buf.extend_from_slice(&tmp[..n]);
+        }
+        assert!(
+            prim_ctrl_buf.windows(prim_payload.len()).any(|w| w == prim_payload),
+            "primary session must still forward 0x7F frames after standby timeout"
+        );
+
+        let media_payload = [0x7Fu8, 0x09, 0x08, 0x07, 0x06];
+        media_host
+            .write_all(&encode_client_binary_frame(&media_payload))
+            .await
+            .unwrap();
+        while Instant::now() < deadline
+            && !media_ctrl_buf
+                .windows(media_payload.len())
+                .any(|w| w == media_payload)
+        {
+            let n = tokio::time::timeout(Duration::from_millis(300), media_ctrl.read(&mut tmp))
+                .await
+                .expect("media substream must still receive frames after standby timeout")
+                .unwrap();
+            assert!(n > 0, "media substream must not EOF after standby timeout");
+            media_ctrl_buf.extend_from_slice(&tmp[..n]);
+        }
+        assert!(
+            media_ctrl_buf
+                .windows(media_payload.len())
+                .any(|w| w == media_payload),
+            "media substream must still forward 0x7F frames after standby timeout"
+        );
+
+        // 4. Orphan room with NO active bridge: stays registered while a second waiter is still live,
+        //    then cleans up once the last unpaired waiter exits.
+        let orphan_room = "standby-room-orphan";
+        let orphan_h1 = Arc::new(http_relay::HttpRelayTunnelHub::new(secret));
+        let orphan_h2 = Arc::new(http_relay::HttpRelayTunnelHub::new(secret));
+        let t1 = tokio::spawn(handle_relay_pair_with_timeouts(
+            RelayEndpoint::Http(Arc::clone(&orphan_h1)),
+            Arc::clone(&state),
+            orphan_room.to_owned(),
+            "host".to_owned(),
+            secret.to_owned(),
+            0,
+            0,
+            Duration::from_millis(50),
+            Duration::from_millis(50),
+        ));
+        let t2 = tokio::spawn(handle_relay_pair_with_timeouts(
+            RelayEndpoint::Http(Arc::clone(&orphan_h2)),
+            Arc::clone(&state),
+            orphan_room.to_owned(),
+            "host".to_owned(),
+            secret.to_owned(),
+            0,
+            0,
+            Duration::from_millis(160),
+            Duration::from_millis(160),
+        ));
+        t1.await.unwrap();
+        assert!(
+            state.has_registered_primary_session(orphan_room),
+            "primary registration must stay alive while another standby waiter is still waiting"
+        );
+        t2.await.unwrap();
+        assert!(
+            !state.has_registered_primary_session(orphan_room),
+            "primary registration must be cleaned up once 0 active bridges and 0 waiters remain"
+        );
+
+        drop(prim_ctrl);
+        drop(prim_host);
+        drop(media_ctrl);
+        drop(media_host);
         srv.abort();
     }
 }
