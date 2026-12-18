@@ -249,9 +249,31 @@ detect_linux_container_arch() {
   esac
 }
 
+version_gt() {
+  local a="${1#v}" b="${2#v}"
+  [[ -n "$a" && -n "$b" && "$a" != "$b" ]] || return 1
+  local IFS=.
+  local -a va=($a) vb=($b)
+  local i len="${#va[@]}"
+  (( ${#vb[@]} > len )) && len="${#vb[@]}"
+  for ((i = 0; i < len; i++)); do
+    local na="${va[i]:-0}" nb="${vb[i]:-0}"
+    na="${na%%[^0-9]*}"
+    nb="${nb%%[^0-9]*}"
+    na="${na:-0}"
+    nb="${nb:-0}"
+    if (( 10#$na > 10#$nb )); then return 0; fi
+    if (( 10#$na < 10#$nb )); then return 1; fi
+  done
+  return 1
+}
+
 build_image_from_verified_binary() {
   local target_tag="$1"
-  local plat ctx_dir gh_url mirror_url src_url exp_sha act_sha sha_re downloaded=0
+  local plat ctx_dir gh_url mirror_url src_url next_url exp_sha act_sha sha_re downloaded=0
+  local gh_json="" gh_ver="" mir_json="" mir_ver="" source_pref=""
+  local -a src_candidates
+  local idx
   plat="$(detect_linux_container_arch)"
   if [[ "$plat" == unsupported:* ]]; then
     echo "ERROR: Unsupported container architecture (${plat}) for prebuilt binary fallback." >&2
@@ -263,15 +285,51 @@ build_image_from_verified_binary() {
 
   gh_url="https://github.com/${REPO_SLUG}/releases/latest/download/kuku-relay-${plat}"
   mirror_url="${MIRROR_BASE}/kuku-relay-${plat}"
-  for src_url in "$gh_url" "$mirror_url"; do
+  src_candidates=("$gh_url" "$mirror_url")
+
+  source_pref="$(printf '%s' "${KUKU_RELAY_SOURCE:-auto}" | tr '[:upper:]' '[:lower:]')"
+  if [[ "$source_pref" == "mirror" ]]; then
+    src_candidates=("$mirror_url" "$gh_url")
+  elif [[ "$source_pref" != "github" ]]; then
+    gh_json="$(curl -fsSL --connect-timeout 4 --max-time 8 "https://api.github.com/repos/${REPO_SLUG}/releases/latest" 2>/dev/null || true)"
+    gh_ver="$(printf '%s' "$gh_json" | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
+    if [[ -z "$gh_ver" ]]; then
+      echo "GitHub Releases API unreachable; preferring official mirror (${MIRROR_BASE}) first." >&2
+      src_candidates=("$mirror_url" "$gh_url")
+    else
+      mir_json="$(curl -fsSL --connect-timeout 4 --max-time 8 "${MIRROR_BASE}/version.json" 2>/dev/null || true)"
+      mir_ver="$(printf '%s' "$mir_json" | sed -n 's/.*"version":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
+      if [[ -z "$mir_ver" ]]; then
+        mir_ver="$(printf '%s' "$mir_json" | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
+      fi
+      if [[ -n "$mir_ver" ]] && version_gt "$mir_ver" "$gh_ver"; then
+        echo "Official mirror (${mir_ver}) is newer than GitHub Releases (${gh_ver}); preferring mirror first." >&2
+        src_candidates=("$mirror_url" "$gh_url")
+      fi
+    fi
+  fi
+
+  for ((idx = 0; idx < ${#src_candidates[@]}; idx++)); do
+    src_url="${src_candidates[$idx]}"
+    next_url=""
+    if (( idx + 1 < ${#src_candidates[@]} )); then
+      next_url="${src_candidates[$((idx + 1))]}"
+      [[ "$next_url" == "$src_url" ]] && next_url=""
+    fi
+
     echo "Downloading verified static binary (${src_url})..."
-    if curl -fsSL --connect-timeout 8 --max-time 180 "$src_url" -o "${ctx_dir}/kuku-relay" 2>/dev/null \
+    if curl -fsSL --connect-timeout 8 --max-time 180 --speed-time 20 --speed-limit 1024 "$src_url" -o "${ctx_dir}/kuku-relay" 2>/dev/null \
       && curl -fsSL --connect-timeout 8 --max-time 30 "${src_url}.sha256" -o "${ctx_dir}/kuku-relay.sha256" 2>/dev/null; then
       exp_sha="$(awk '{print $1}' "${ctx_dir}/kuku-relay.sha256" | tr '[:upper:]' '[:lower:]' | head -n 1)"
       act_sha="$(sha256_file "${ctx_dir}/kuku-relay" | tr '[:upper:]' '[:lower:]')"
       if [[ ! "$exp_sha" =~ $sha_re ]]; then
-        echo "WARN: Invalid .sha256 format from ${src_url}.sha256; trying next source..." >&2
-        continue
+        echo "WARN: Invalid .sha256 format from ${src_url}.sha256; rejecting." >&2
+        if [[ -n "$next_url" ]]; then
+          echo "Falling back to ${next_url} ..." >&2
+          continue
+        fi
+        echo "ERROR: Mandatory SHA-256 verification failed (invalid checksum manifest). Aborting." >&2
+        return 1
       fi
       if [[ "$exp_sha" != "$act_sha" ]]; then
         echo "ERROR: SHA-256 mismatch for ${src_url} (expected ${exp_sha}, got ${act_sha}). Aborting." >&2
@@ -280,6 +338,9 @@ build_image_from_verified_binary() {
       echo "SHA-256 verified (${act_sha})."
       downloaded=1
       break
+    fi
+    if [[ -n "$next_url" ]]; then
+      echo "Source ${src_url} unreachable or not yet published; falling back to ${next_url} ..." >&2
     fi
   done
 

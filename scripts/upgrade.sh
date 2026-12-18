@@ -193,7 +193,9 @@ TMP_SHA="$(mktemp)"
 TMP_BIN=""
 cleanup_tmp() {
   rm -f "$TMP_SHA"
-  [[ -n "$TMP_BIN" ]] && rm -f "$TMP_BIN"
+  if [[ -n "$TMP_BIN" ]]; then
+    rm -f "$TMP_BIN"
+  fi
 }
 trap cleanup_tmp EXIT
 
@@ -208,15 +210,15 @@ resolve_from_github() {
   local gh_tag="" gh_url=""
   if [[ "$TARGET_VERSION" == "latest" ]]; then
     local api_json
-    api_json="$(curl -fsSL --connect-timeout 8 --max-time 20 "https://api.github.com/repos/${REPO_SLUG}/releases/latest" 2>/dev/null || true)"
-    gh_tag="$(printf '%s' "$api_json" | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+    api_json="$(curl -fsSL --connect-timeout 4 --max-time 8 "https://api.github.com/repos/${REPO_SLUG}/releases/latest" 2>/dev/null || true)"
+    gh_tag="$(printf '%s' "$api_json" | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
     [[ -n "$gh_tag" ]] || return 1
   else
     gh_tag="$TARGET_VERSION"
     [[ "$gh_tag" != v* ]] && gh_tag="v${gh_tag}"
   fi
   gh_url="https://github.com/${REPO_SLUG}/releases/download/${gh_tag}/kuku-relay-${PLAT}"
-  if curl -fsSL --connect-timeout 8 --max-time 20 "${gh_url}.sha256" -o "$TMP_SHA" 2>/dev/null; then
+  if curl -fsSL --connect-timeout 4 --max-time 12 "${gh_url}.sha256" -o "$TMP_SHA" 2>/dev/null; then
     local cand_sha
     cand_sha="$(awk '{print $1}' "$TMP_SHA" | tr '[:upper:]' '[:lower:]' | head -n 1)"
     if [[ "$cand_sha" =~ $SHA_RE ]]; then
@@ -287,51 +289,102 @@ version_gt() {
   return 1
 }
 
+SOURCE_PREF="$(printf '%s' "${KUKU_RELAY_SOURCE:-auto}" | tr '[:upper:]' '[:lower:]')"
 GH_OK=0
 GH_TAG=""
 GH_VER=""
 GH_URL=""
 GH_SHA=""
 GH_LABEL=""
-if resolve_from_github; then
-  GH_OK=1
-  GH_TAG="$RELEASE_TAG"
-  GH_VER="$CLEAN_REMOTE_VER"
-  GH_URL="$ASSET_URL"
-  GH_SHA="$EXP_SHA"
-  GH_LABEL="$SOURCE_LABEL"
-fi
+MIR_OK=0
+MIR_TAG=""
+MIR_VER=""
+MIR_URL=""
+MIR_SHA=""
+MIR_LABEL=""
+ALT_URL=""
+ALT_SHA=""
+ALT_VER=""
+ALT_LABEL=""
 
-if [[ "$TARGET_VERSION" == "latest" ]]; then
-  # Compare GitHub Releases and official mirror so nodes always pick the fresher verified build
-  # (e.g. while GitHub Actions CI is still compiling or if GitHub API is stale/blocked).
-  MIR_OK=0
+if [[ "$SOURCE_PREF" == "mirror" ]]; then
   if resolve_from_mirror; then
     MIR_OK=1
+    MIR_TAG="$RELEASE_TAG"
+    MIR_VER="$CLEAN_REMOTE_VER"
+    MIR_URL="$ASSET_URL"
+    MIR_SHA="$EXP_SHA"
+    MIR_LABEL="$SOURCE_LABEL"
+  elif resolve_from_github; then
+    GH_OK=1
+    GH_TAG="$RELEASE_TAG"
+    GH_VER="$CLEAN_REMOTE_VER"
+    GH_URL="$ASSET_URL"
+    GH_SHA="$EXP_SHA"
+    GH_LABEL="$SOURCE_LABEL"
+  else
+    echo "ERROR: Failed to resolve verified release metadata (.sha256) from both ${MIRROR_BASE} and GitHub Releases." >&2
+    exit 1
   fi
-  if [[ "$GH_OK" -eq 1 && "$MIR_OK" -eq 1 ]]; then
-    if ! version_gt "$CLEAN_REMOTE_VER" "$GH_VER"; then
+else
+  if resolve_from_github; then
+    GH_OK=1
+    GH_TAG="$RELEASE_TAG"
+    GH_VER="$CLEAN_REMOTE_VER"
+    GH_URL="$ASSET_URL"
+    GH_SHA="$EXP_SHA"
+    GH_LABEL="$SOURCE_LABEL"
+  fi
+
+  if [[ "$TARGET_VERSION" == "latest" && "$SOURCE_PREF" != "github" ]]; then
+    # Compare GitHub Releases and official mirror so nodes always pick the fresher verified build
+    # (e.g. while GitHub Actions CI is still compiling or if GitHub API is stale/blocked).
+    if resolve_from_mirror; then
+      MIR_OK=1
+      MIR_TAG="$RELEASE_TAG"
+      MIR_VER="$CLEAN_REMOTE_VER"
+      MIR_URL="$ASSET_URL"
+      MIR_SHA="$EXP_SHA"
+      MIR_LABEL="$SOURCE_LABEL"
+    fi
+    if [[ "$GH_OK" -eq 1 && "$MIR_OK" -eq 1 ]]; then
+      if version_gt "$MIR_VER" "$GH_VER"; then
+        RELEASE_TAG="$MIR_TAG"
+        CLEAN_REMOTE_VER="$MIR_VER"
+        ASSET_URL="$MIR_URL"
+        EXP_SHA="$MIR_SHA"
+        SOURCE_LABEL="$MIR_LABEL"
+        ALT_URL="$GH_URL"
+        ALT_SHA="$GH_SHA"
+        ALT_VER="$GH_VER"
+        ALT_LABEL="$GH_LABEL"
+      else
+        RELEASE_TAG="$GH_TAG"
+        CLEAN_REMOTE_VER="$GH_VER"
+        ASSET_URL="$GH_URL"
+        EXP_SHA="$GH_SHA"
+        SOURCE_LABEL="$GH_LABEL"
+        ALT_URL="$MIR_URL"
+        ALT_SHA="$MIR_SHA"
+        ALT_VER="$MIR_VER"
+        ALT_LABEL="$MIR_LABEL"
+      fi
+    elif [[ "$GH_OK" -eq 1 ]]; then
       RELEASE_TAG="$GH_TAG"
       CLEAN_REMOTE_VER="$GH_VER"
       ASSET_URL="$GH_URL"
       EXP_SHA="$GH_SHA"
       SOURCE_LABEL="$GH_LABEL"
+    elif [[ "$MIR_OK" -eq 0 ]]; then
+      echo "ERROR: Failed to resolve verified release metadata (.sha256) from both GitHub Releases and ${MIRROR_BASE}." >&2
+      exit 1
     fi
-  elif [[ "$GH_OK" -eq 1 ]]; then
-    RELEASE_TAG="$GH_TAG"
-    CLEAN_REMOTE_VER="$GH_VER"
-    ASSET_URL="$GH_URL"
-    EXP_SHA="$GH_SHA"
-    SOURCE_LABEL="$GH_LABEL"
-  elif [[ "$MIR_OK" -eq 0 ]]; then
-    echo "ERROR: Failed to resolve verified release metadata (.sha256) from both GitHub Releases and ${MIRROR_BASE}." >&2
-    exit 1
-  fi
-elif [[ "$GH_OK" -eq 0 ]]; then
-  echo "GitHub Releases unavailable; checking official mirror (${MIRROR_BASE})..." >&2
-  if ! resolve_from_mirror; then
-    echo "ERROR: Failed to resolve verified release metadata (.sha256) from both GitHub Releases and ${MIRROR_BASE}." >&2
-    exit 1
+  elif [[ "$GH_OK" -eq 0 ]]; then
+    echo "GitHub Releases unavailable; checking official mirror (${MIRROR_BASE})..." >&2
+    if ! resolve_from_mirror; then
+      echo "ERROR: Failed to resolve verified release metadata (.sha256) from both GitHub Releases and ${MIRROR_BASE}." >&2
+      exit 1
+    fi
   fi
 fi
 
@@ -390,7 +443,24 @@ fi
 
 TMP_BIN="$(mktemp "${BIN_DIR}/.kuku-relay-upgrade.XXXXXX")"
 echo "Downloading ${ASSET_URL} ..."
-curl -fsSL --connect-timeout 8 --max-time 180 "$ASSET_URL" -o "$TMP_BIN"
+if ! curl -fsSL --connect-timeout 8 --max-time 180 --speed-time 20 --speed-limit 1024 "$ASSET_URL" -o "$TMP_BIN"; then
+  local_can_fallback=0
+  if [[ -n "$ALT_URL" && "$ALT_URL" != "$ASSET_URL" && "$ALT_SHA" =~ $SHA_RE ]]; then
+    local_can_fallback=1
+    if [[ "$TARGET_VERSION" == "latest" && -n "$ALT_VER" && "$CURRENT_VER" =~ ^[0-9]+(\.[0-9]+)+$ ]] && version_gt "$CURRENT_VER" "$ALT_VER"; then
+      local_can_fallback=0
+    fi
+  fi
+  if [[ "$local_can_fallback" -eq 1 ]]; then
+    echo "WARN: Failed to download from ${ASSET_URL}; falling back to ${ALT_LABEL:-alternate source} (${ALT_URL})..." >&2
+    ASSET_URL="$ALT_URL"
+    EXP_SHA="$ALT_SHA"
+    curl -fsSL --connect-timeout 8 --max-time 180 --speed-time 20 --speed-limit 1024 "$ASSET_URL" -o "$TMP_BIN"
+  else
+    echo "ERROR: Failed to download release binary from ${ASSET_URL}." >&2
+    exit 1
+  fi
+fi
 
 ACT_SHA="$(sha256_file "$TMP_BIN" | tr '[:upper:]' '[:lower:]')"
 if [[ ! "$EXP_SHA" =~ $SHA_RE || "$EXP_SHA" != "$ACT_SHA" ]]; then

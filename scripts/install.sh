@@ -554,28 +554,52 @@ download_verified_binary() {
   local gh_url="https://github.com/${REPO_SLUG}/releases/latest/download/kuku-relay-${plat}"
   local mirror_url="${MIRROR_BASE}/kuku-relay-${plat}"
   local sha_re='^[0-9a-f]{64}$'
-  local tmp_bin tmp_sha src_url exp_sha act_sha gh_ver mir_ver
+  local tmp_bin tmp_sha src_url next_url exp_sha act_sha gh_json="" gh_ver="" mir_json="" mir_ver="" source_pref=""
   local -a src_candidates=("$gh_url" "$mirror_url")
+  local idx
 
-  gh_ver="$(curl -fsSL --connect-timeout 4 --max-time 8 "https://api.github.com/repos/${REPO_SLUG}/releases/latest" 2>/dev/null | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
-  mir_ver="$(curl -fsSL --connect-timeout 4 --max-time 8 "${MIRROR_BASE}/version.json" 2>/dev/null | sed -n 's/.*"version":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
-  if [[ -n "$mir_ver" && -n "$gh_ver" ]] && version_gt "$mir_ver" "$gh_ver"; then
+  source_pref="$(printf '%s' "${KUKU_RELAY_SOURCE:-auto}" | tr '[:upper:]' '[:lower:]')"
+  if [[ "$source_pref" == "mirror" ]]; then
     src_candidates=("$mirror_url" "$gh_url")
+  elif [[ "$source_pref" != "github" ]]; then
+    gh_json="$(curl -fsSL --connect-timeout 4 --max-time 8 "https://api.github.com/repos/${REPO_SLUG}/releases/latest" 2>/dev/null || true)"
+    gh_ver="$(printf '%s' "$gh_json" | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
+    if [[ -z "$gh_ver" ]]; then
+      echo "GitHub Releases API unreachable; preferring official mirror (${MIRROR_BASE}) first." >&2
+      src_candidates=("$mirror_url" "$gh_url")
+    else
+      mir_json="$(curl -fsSL --connect-timeout 4 --max-time 8 "${MIRROR_BASE}/version.json" 2>/dev/null || true)"
+      mir_ver="$(printf '%s' "$mir_json" | sed -n 's/.*"version":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
+      if [[ -z "$mir_ver" ]]; then
+        mir_ver="$(printf '%s' "$mir_json" | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
+      fi
+      if [[ -n "$mir_ver" ]] && version_gt "$mir_ver" "$gh_ver"; then
+        echo "Official mirror (${mir_ver}) is newer than GitHub Releases (${gh_ver}); preferring mirror first." >&2
+        src_candidates=("$mirror_url" "$gh_url")
+      fi
+    fi
   fi
 
   tmp_bin="$(mktemp "${INSTALL_DIR}/.kuku-relay.XXXXXX")"
   tmp_sha="$(mktemp)"
 
-  for src_url in "${src_candidates[@]}"; do
+  for ((idx = 0; idx < ${#src_candidates[@]}; idx++)); do
+    src_url="${src_candidates[$idx]}"
+    next_url=""
+    if (( idx + 1 < ${#src_candidates[@]} )); then
+      next_url="${src_candidates[$((idx + 1))]}"
+      [[ "$next_url" == "$src_url" ]] && next_url=""
+    fi
+
     echo "Downloading release binary: ${src_url} ..."
-    if curl -fsSL --connect-timeout 8 --max-time 180 "$src_url" -o "$tmp_bin" 2>/dev/null \
+    if curl -fsSL --connect-timeout 8 --max-time 180 --speed-time 20 --speed-limit 1024 "$src_url" -o "$tmp_bin" 2>/dev/null \
       && curl -fsSL --connect-timeout 8 --max-time 30 "${src_url}.sha256" -o "$tmp_sha" 2>/dev/null; then
       exp_sha="$(awk '{print $1}' "$tmp_sha" | tr '[:upper:]' '[:lower:]' | head -n 1)"
       act_sha="$(sha256_file "$tmp_bin" | tr '[:upper:]' '[:lower:]')"
       if [[ ! "$exp_sha" =~ $sha_re ]]; then
         echo "WARN: Invalid .sha256 format from ${src_url}.sha256; rejecting." >&2
-        if [[ "$src_url" == "$gh_url" && "$gh_url" != "$mirror_url" ]]; then
-          echo "Falling back to official mirror (${MIRROR_BASE})..." >&2
+        if [[ -n "$next_url" ]]; then
+          echo "Falling back to ${next_url} ..." >&2
           continue
         fi
         rm -f "$tmp_bin" "$tmp_sha"
@@ -591,14 +615,18 @@ download_verified_binary() {
       echo "SHA-256 verified (${act_sha})."
       chmod 0755 "$tmp_bin"
       if ! "$tmp_bin" --version >/dev/null 2>&1; then
-        echo "WARN: Downloaded binary from ${src_url} cannot execute on this OS/libc; trying fallback mirror/source..." >&2
+        if [[ -n "$next_url" ]]; then
+          echo "WARN: Downloaded binary from ${src_url} cannot execute on this OS/libc; trying fallback source..." >&2
+        else
+          echo "WARN: Downloaded binary from ${src_url} cannot execute on this OS/libc." >&2
+        fi
         continue
       fi
       mv -f "$tmp_bin" "$dest_bin"
       return 0
     fi
-    if [[ "$src_url" == "$gh_url" && "$gh_url" != "$mirror_url" ]]; then
-      echo "GitHub Releases unreachable or not yet published; falling back to mirror ${mirror_url} ..." >&2
+    if [[ -n "$next_url" ]]; then
+      echo "Source ${src_url} unreachable or not yet published; falling back to ${next_url} ..." >&2
     fi
   done
 
