@@ -433,6 +433,8 @@ async fn main() {
                --public-ip <HOST>       Public IP or domain displayed in connection summary (or RELAY_PUBLIC_IP)\n  \
                --pubkey <HEX>           Optional 64-hex Ed25519 public key fingerprint (or KUKU_RELAY_PUBKEY)\n  \
                --max-sessions <N>       Optional concurrent session ceiling (0 = unlimited, default: 0)\n  \
+               --max-session-kbps <K>   Optional per-session bandwidth cap in kbps (0 = unlimited; or RELAY_MAX_SESSION_KBPS)\n  \
+               --max-bandwidth-mbps <M> Optional bandwidth hint in Mbps (derives session cap if --max-session-kbps unset; or RELAY_MAX_BANDWIDTH_MBPS)\n  \
                --tls-cert-dir <DIR>     Optional TLS certificate directory for single-port WSS + HTTPS mode with 30s auto hot-reload (or RELAY_TLS_CERT_DIR)\n  \
                --tls-cert <PATH>        Optional TLS fullchain PEM for single-port WSS + HTTPS mode (or RELAY_TLS_CERT)\n  \
                --tls-key <PATH>         Optional TLS private key PEM for single-port WSS + HTTPS mode (or RELAY_TLS_KEY)\n  \
@@ -572,6 +574,20 @@ async fn main() {
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(0);
 
+    let max_bandwidth_mbps_cli = cli_flag(&args, "--max-bandwidth-mbps")
+        .map(str::to_owned)
+        .or_else(|| non_empty_env("RELAY_MAX_BANDWIDTH_MBPS"))
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|&m| m > 0)
+        .unwrap_or(0);
+
+    let max_session_kbps = cli_flag(&args, "--max-session-kbps")
+        .map(str::to_owned)
+        .or_else(|| non_empty_env("RELAY_MAX_SESSION_KBPS"))
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|&k| k > 0)
+        .unwrap_or_else(|| max_bandwidth_mbps_cli.saturating_mul(1_000));
+
     let trust_proxy = has_flag(&args, "--trust-proxy")
         || non_empty_env("RELAY_TRUST_PROXY")
             .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
@@ -656,6 +672,7 @@ async fn main() {
         access_key: access_key_opt.clone(),
         server_pubkey_hex: server_pubkey_hex.clone(),
         max_sessions,
+        max_session_kbps,
         trust_proxy,
         contributed: contributed_cfg_opt.clone(),
         local_auto_update_locked_off: auto_update_policy.local_locked_off,

@@ -74,6 +74,7 @@ const CONTROLLER_HOST_JOIN_TIMEOUT_MS: u64 = 7_500;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(12);
 const IP_AUTH_FAIL_WINDOW: Duration = Duration::from_secs(60);
 const IP_AUTH_FAIL_LIMIT: u32 = 12;
+#[cfg(not(target_os = "linux"))]
 const SOCKET_BUF_BYTES: usize = 8 * 1024 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 64 * 1024;
 const DIAG_MAX_BYTES: usize = 32 * 1024 * 1024;
@@ -152,6 +153,9 @@ pub struct RelayConfig {
     pub server_pubkey_hex: Option<String>,
     /// Optional ceiling on concurrent paired sessions (`0` = unlimited).
     pub max_sessions: usize,
+    /// Optional per-session bandwidth ceiling in kbps (`0` = unlimited). Advertised via
+    /// `capabilities.effective_session_kbps` and enforced across all lanes of a session.
+    pub max_session_kbps: u32,
     /// Honor `X-Forwarded-For` / `X-Real-IP` from private reverse proxies (`false` by default).
     pub trust_proxy: bool,
     /// When `Some`, switches from shared Access Key mode to Community Contributed Pool mode
@@ -231,6 +235,25 @@ impl TokenBucketLimiter {
     }
 }
 
+struct SharedSessionRateLimiter {
+    inner: std::sync::Mutex<TokenBucketLimiter>,
+}
+
+impl SharedSessionRateLimiter {
+    fn from_kbps(kbps: u32) -> Self {
+        Self {
+            inner: std::sync::Mutex::new(TokenBucketLimiter::from_kbps(kbps)),
+        }
+    }
+
+    fn consume(&self, bytes: usize) -> Duration {
+        self.inner
+            .lock()
+            .map(|mut g| g.consume(bytes))
+            .unwrap_or(Duration::ZERO)
+    }
+}
+
 /// Lock-free cross-lane (`WS` + `__media_*` + `__raw_*` + `KRP-UDP`) session byte meter.
 pub struct SessionMeterEntry {
     pub base_sid: String,
@@ -244,6 +267,7 @@ pub struct SessionMeterEntry {
     pub active_pipes: AtomicU32,
     pub started_at_ms: u64,
     pub report_lock: AsyncMutex<()>,
+    session_rate_limiter: std::sync::OnceLock<Arc<SharedSessionRateLimiter>>,
 }
 
 impl SessionMeterEntry {
@@ -260,7 +284,18 @@ impl SessionMeterEntry {
             active_pipes: AtomicU32::new(0),
             started_at_ms: now_epoch_ms(),
             report_lock: AsyncMutex::new(()),
+            session_rate_limiter: std::sync::OnceLock::new(),
         }
+    }
+
+    pub(crate) fn shared_rate_limiter(&self, kbps: u32) -> Option<Arc<SharedSessionRateLimiter>> {
+        if kbps == 0 {
+            return None;
+        }
+        Some(Arc::clone(
+            self.session_rate_limiter
+                .get_or_init(|| Arc::new(SharedSessionRateLimiter::from_kbps(kbps))),
+        ))
     }
 
     #[inline]
@@ -550,6 +585,7 @@ pub struct RelayState {
     expected_key: String,
     expected_key_sha256: [u8; 32],
     max_sessions: usize,
+    max_session_kbps: u32,
     trust_proxy: bool,
     pub active_sessions: AtomicUsize,
     pub total_bytes_relayed: AtomicU64,
@@ -831,6 +867,7 @@ impl RelayState {
             (k, h)
         };
         let max_sessions = config.max_sessions;
+        let max_session_kbps = config.max_session_kbps;
         let trust_proxy = config.trust_proxy;
         let initial_cert_json = config
             .contributed
@@ -896,6 +933,7 @@ impl RelayState {
             expected_key: clean_key,
             expected_key_sha256,
             max_sessions,
+            max_session_kbps,
             trust_proxy,
             active_sessions: AtomicUsize::new(0),
             total_bytes_relayed: AtomicU64::new(0),
@@ -1370,7 +1408,7 @@ fn spawn_maintenance_sweeper(state: Arc<RelayState>) {
     });
 }
 
-/// Binds a low-latency TCP listener (`SO_REUSEADDR`, `TCP_NODELAY`, `8 MiB` buffers, `4096` backlog).
+/// Binds a low-latency TCP listener (`SO_REUSEADDR`, `TCP_NODELAY`, Linux TCP autotuning, `4096` backlog).
 pub fn bind_tuned_tcp_listener_sync(addr: SocketAddr) -> std::io::Result<std::net::TcpListener> {
     let domain = if addr.is_ipv6() {
         socket2::Domain::IPV6
@@ -1380,8 +1418,11 @@ pub fn bind_tuned_tcp_listener_sync(addr: SocketAddr) -> std::io::Result<std::ne
     let sock = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
     let _ = sock.set_reuse_address(true);
     let _ = sock.set_tcp_nodelay(true);
-    let _ = sock.set_send_buffer_size(SOCKET_BUF_BYTES);
-    let _ = sock.set_recv_buffer_size(SOCKET_BUF_BYTES);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = sock.set_send_buffer_size(2 * 1024 * 1024);
+        let _ = sock.set_recv_buffer_size(2 * 1024 * 1024);
+    }
     let ka = socket2::TcpKeepalive::new()
         .with_time(Duration::from_secs(15))
         .with_interval(Duration::from_secs(5));
@@ -1401,12 +1442,16 @@ pub fn bind_tuned_addr_str_sync(bind_addr: &str) -> std::io::Result<std::net::Tc
     Ok(std_listener)
 }
 
-/// Applies `TCP_NODELAY`, `8 MiB` socket buffers, and `15s` keepalive on every accepted TCP stream.
+/// Applies `TCP_NODELAY` and `15s` keepalive on every accepted TCP stream while preserving
+/// Linux kernel TCP buffer autotuning (`tcp_wmem`/`tcp_rmem`) to prevent 3M–5M bufferbloat.
 pub fn tune_accepted_tcp_stream(stream: &mut tokio::net::TcpStream) {
     let _ = stream.set_nodelay(true);
     let sock_ref = socket2::SockRef::from(&*stream);
-    let _ = sock_ref.set_send_buffer_size(SOCKET_BUF_BYTES);
-    let _ = sock_ref.set_recv_buffer_size(SOCKET_BUF_BYTES);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = sock_ref.set_send_buffer_size(SOCKET_BUF_BYTES.min(2 * 1024 * 1024));
+        let _ = sock_ref.set_recv_buffer_size(SOCKET_BUF_BYTES.min(2 * 1024 * 1024));
+    }
     let ka = socket2::TcpKeepalive::new()
         .with_time(Duration::from_secs(15))
         .with_interval(Duration::from_secs(5));
@@ -2598,7 +2643,7 @@ pub fn spawn_contributed_cloud_workers(state: Arc<RelayState>, listen_port: u16)
                 "protocol_version": PROTOCOL_VERSION,
                 "listen_port": listen_port,
                 "arch": updater::current_relay_arch().unwrap_or(std::env::consts::ARCH),
-                "socket_buf_mb": 8,
+                "socket_buf_mb": 0,
                 "udp_relay_enabled": true,
                 "max_parallel_lanes": 8,
                 "supports_http_tunnel": true,
@@ -3002,7 +3047,11 @@ fn extract_peer_ip(trust_proxy: bool, headers: &HeaderMap, peer: Option<SocketAd
     }
 }
 
-pub(crate) fn capabilities_json_with_tls(tls_enabled: bool, udp_port: u16) -> serde_json::Value {
+pub(crate) fn capabilities_json_with_tls_and_cap(
+    tls_enabled: bool,
+    udp_port: u16,
+    effective_session_kbps: u32,
+) -> serde_json::Value {
     let mut obj = serde_json::json!({
         "protocol_version": PROTOCOL_VERSION,
         "max_parallel_lanes": 8,
@@ -3013,8 +3062,8 @@ pub(crate) fn capabilities_json_with_tls(tls_enabled: bool, udp_port: u16) -> se
         "supports_diag_speedtest": true,
         "supports_http_tunnel": true,
         "tls_enabled": tls_enabled,
-        "socket_buf_mb": 8,
-        "effective_session_kbps": 0,
+        "socket_buf_mb": 0,
+        "effective_session_kbps": effective_session_kbps,
     });
     if udp_port > 0
         && let Some(map) = obj.as_object_mut()
@@ -3022,6 +3071,10 @@ pub(crate) fn capabilities_json_with_tls(tls_enabled: bool, udp_port: u16) -> se
         map.insert("udp_port".to_owned(), serde_json::json!(udp_port));
     }
     obj
+}
+
+pub(crate) fn capabilities_json_with_tls(tls_enabled: bool, udp_port: u16) -> serde_json::Value {
+    capabilities_json_with_tls_and_cap(tls_enabled, udp_port, 0)
 }
 
 async fn api_healthz(State(state): State<Arc<RelayState>>) -> Response {
@@ -3058,9 +3111,10 @@ async fn api_healthz(State(state): State<Arc<RelayState>>) -> Response {
             "total_bytes_relayed": state.total_bytes_relayed.load(Ordering::Relaxed),
             "udp_migrations_total": state.udp_migrations_total.load(Ordering::Relaxed),
             "udp_fast_enabled": true,
-            "capabilities": capabilities_json_with_tls(
+            "capabilities": capabilities_json_with_tls_and_cap(
                 tls_enabled,
                 state.active_udp_port.load(Ordering::Relaxed),
+                state.max_session_kbps,
             ),
         })),
     )
@@ -3093,9 +3147,10 @@ async fn api_node_cert(State(state): State<Arc<RelayState>>) -> Response {
 async fn api_capabilities(State(state): State<Arc<RelayState>>) -> Response {
     (
         [(header::CACHE_CONTROL, "no-store")],
-        Json(capabilities_json_with_tls(
+        Json(capabilities_json_with_tls_and_cap(
             state.is_tls_enabled(),
             state.active_udp_port.load(Ordering::Relaxed),
+            state.max_session_kbps,
         )),
     )
         .into_response()
@@ -4364,9 +4419,10 @@ async fn ws_relay_upgrade(
             .into_response();
     }
 
-    let caps_str = capabilities_json_with_tls(
+    let caps_str = capabilities_json_with_tls_and_cap(
         state.is_tls_enabled(),
         state.active_udp_port.load(Ordering::Relaxed),
+        state.max_session_kbps,
     )
     .to_string();
     let sid_owned = clean_sid.to_owned();
@@ -5312,12 +5368,17 @@ async fn pump_one_way(
     mut tx: RelayPeerTx,
     state: Arc<RelayState>,
     meter: Option<Arc<SessionMeterEntry>>,
+    shared_lim: Option<Arc<SharedSessionRateLimiter>>,
     ticket_max_kbps: u32,
     is_ctrl_to_host: bool,
     peer_stop_tx: tokio::sync::watch::Sender<Option<RelayPipeStopReason>>,
     mut peer_stop_rx: tokio::sync::watch::Receiver<Option<RelayPipeStopReason>>,
 ) -> RelayPipeStopReason {
-    let mut lim = (ticket_max_kbps > 0).then(|| TokenBucketLimiter::from_kbps(ticket_max_kbps));
+    let mut local_lim = if shared_lim.is_none() && ticket_max_kbps > 0 {
+        Some(TokenBucketLimiter::from_kbps(ticket_max_kbps))
+    } else {
+        None
+    };
     let mut ping_iv = tokio::time::interval(Duration::from_secs(25));
     ping_iv.tick().await;
     let mut write_timer = Box::pin(tokio::time::sleep(WRITE_TIMEOUT));
@@ -5357,10 +5418,14 @@ async fn pump_one_way(
                     }
                     ControlFlow::Continue((None, _)) => {}
                     ControlFlow::Continue((Some(first_out), batch_pace_bytes)) => {
-                        if batch_pace_bytes > 0
-                            && let Some(ref mut l) = lim
-                        {
-                            let delay = l.consume(batch_pace_bytes);
+                        if batch_pace_bytes > 0 {
+                            let delay = if let Some(ref sl) = shared_lim {
+                                sl.consume(batch_pace_bytes)
+                            } else if let Some(ref mut l) = local_lim {
+                                l.consume(batch_pace_bytes)
+                            } else {
+                                Duration::ZERO
+                            };
                             if !delay.is_zero() {
                                 tokio::time::sleep(delay).await;
                             }
@@ -5372,9 +5437,12 @@ async fn pump_one_way(
                         let batch_ok = {
                             let batch_fut = async {
                                 tx.feed_msg(first_out).await?;
-                                // Cap micro-batch coalescing to <= 3 ready follow-up frames so live
-                                // video frames flush immediately instead of clumping 32 frames.
+                                // Cap micro-batch coalescing to <= 3 ready follow-up frames and
+                                // <= 48 KiB so live video frames flush immediately on 3M–5M links.
                                 for _ in 0..3 {
+                                    if batch_pace_bytes.saturating_add(extra_pace_bytes) >= 48 * 1024 {
+                                        break;
+                                    }
                                     let next_m = match rx.try_next_ready() {
                                         ControlFlow::Continue(None) => break,
                                         ControlFlow::Continue(Some(m)) => m,
@@ -5417,10 +5485,14 @@ async fn pump_one_way(
                         if should_exit {
                             break;
                         }
-                        if extra_pace_bytes > 0
-                            && let Some(ref mut l) = lim
-                        {
-                            let delay = l.consume(extra_pace_bytes);
+                        if extra_pace_bytes > 0 {
+                            let delay = if let Some(ref sl) = shared_lim {
+                                sl.consume(extra_pace_bytes)
+                            } else if let Some(ref mut l) = local_lim {
+                                l.consume(extra_pace_bytes)
+                            } else {
+                                Duration::ZERO
+                            };
                             if !delay.is_zero() {
                                 tokio::time::sleep(delay).await;
                             }
@@ -5453,11 +5525,21 @@ async fn bridge_two_peers(
 ) {
     let (base_sid, sub_tag) = split_substream_sid(session_id);
     let is_media_lane = sub_tag.is_some();
-    let meter_opt = state
-        .config
-        .contributed
+    let effective_kbps = if ticket_max_kbps > 0 && state.max_session_kbps > 0 {
+        ticket_max_kbps.min(state.max_session_kbps)
+    } else if ticket_max_kbps > 0 {
+        ticket_max_kbps
+    } else {
+        state.max_session_kbps
+    };
+    let meter_opt = if state.config.contributed.is_some() || effective_kbps > 0 {
+        Some(state.get_or_create_meter(base_sid, max_bytes_grant))
+    } else {
+        None
+    };
+    let shared_lim = meter_opt
         .as_ref()
-        .map(|_| state.get_or_create_meter(base_sid, max_bytes_grant));
+        .and_then(|m| m.shared_rate_limiter(effective_kbps));
     let _pipe_guard = meter_opt.as_ref().map(|m| {
         m.active_pipes.fetch_add(1, Ordering::Relaxed);
         MeterPipeGuard(Arc::clone(m))
@@ -5491,7 +5573,7 @@ async fn bridge_two_peers(
                 ctrl_bind_mac: derive_udp_bind_mac(false, session_id, ctrl_tok),
                 host_addr: None,
                 ctrl_addr: None,
-                ticket_max_kbps,
+                ticket_max_kbps: effective_kbps,
                 udp_window_sec: AtomicU64::new(0),
                 udp_window_bytes: AtomicU64::new(0),
                 meter: meter_opt.clone(),
@@ -5517,7 +5599,8 @@ async fn bridge_two_peers(
         ctrl_tx,
         Arc::clone(&state),
         meter_opt.clone(),
-        ticket_max_kbps,
+        shared_lim.clone(),
+        effective_kbps,
         false,
         peer_stop_tx.clone(),
         peer_stop_rx.clone(),
@@ -5527,7 +5610,8 @@ async fn bridge_two_peers(
         host_tx,
         Arc::clone(&state),
         meter_opt.clone(),
-        ticket_max_kbps,
+        shared_lim,
+        effective_kbps,
         true,
         peer_stop_tx.clone(),
         peer_stop_rx,
@@ -5741,6 +5825,7 @@ mod tests {
             access_key: Some(secret.into()),
             server_pubkey_hex: Some("bb".repeat(32)),
             max_sessions: 0,
+            max_session_kbps: 0,
             trust_proxy: false,
             contributed: None,
             ..RelayConfig::default()
@@ -6114,6 +6199,7 @@ mod tests {
             access_key: None,
             server_pubkey_hex: None,
             max_sessions: 0,
+            max_session_kbps: 0,
             trust_proxy: false,
             contributed: Some(ContributedRelayConfig {
                 node_id: "node-oss-contrib-1".into(),
@@ -6423,6 +6509,7 @@ mod tests {
             access_key: None,
             server_pubkey_hex: None,
             max_sessions: 1,
+            max_session_kbps: 0,
             trust_proxy: false,
             contributed: Some(ContributedRelayConfig {
                 node_id: "node-redteam-1".into(),
@@ -6948,6 +7035,7 @@ mod tests {
                 access_key: None,
                 server_pubkey_hex: None,
                 max_sessions: 0,
+            max_session_kbps: 0,
                 trust_proxy: false,
                 contributed: Some(ContributedRelayConfig {
                     node_id: "contrib-switch-1".into(),
@@ -7089,6 +7177,7 @@ fl3aukUsDUlz4BDDoj2g6JyJDxOk7K+tjPVEVJYbYlXH5M//eRWpibdk\n\
             access_key: Some(sh_key.into()),
             server_pubkey_hex: None,
             max_sessions: 32,
+            max_session_kbps: 0,
             trust_proxy: false,
             contributed: None,
             ..RelayConfig::default()
