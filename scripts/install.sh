@@ -755,19 +755,8 @@ if [[ -n "$TLS_CERT_FILE" || -n "$TLS_KEY_FILE" ]] && [[ -z "$TLS_CERT_FILE" || 
   exit 1
 fi
 
-ACCESS_KEY=""
-if [[ "$TARGET_MODE" == "contributed" ]]; then
-  if [[ -n "$ENROLL_TOKEN" ]]; then
-    validate_enroll_token "$ENROLL_TOKEN"
-  elif [[ ! -f "/var/lib/kuku-relay/contributed-state.json" ]]; then
-    echo "ERROR: Community Contributed Mode requires --enroll-token <TOKEN>." >&2
-    exit 1
-  fi
-  validate_cloud_url "$CLOUD_URL"
-else
-  ACCESS_KEY="${CLI_KEY:-${KUKU_RELAY_KEY:-${SELF_HOSTED_ACCESS_KEY:-${SAVED_KEY:-$(generate_key)}}}}"
-  validate_access_key "$ACCESS_KEY"
-fi
+ACCESS_KEY="${CLI_KEY:-${KUKU_RELAY_KEY:-${SELF_HOSTED_ACCESS_KEY:-${SAVED_KEY:-$(generate_key)}}}}"
+validate_access_key "$ACCESS_KEY"
 
 write_env_file() {
   local target="$1"
@@ -775,38 +764,15 @@ write_env_file() {
   target_dir="$(dirname "$target")"
   mkdir -p "$target_dir"
   tmp_env="$(umask 077 && mktemp "${target_dir}/.kuku-relay-env.XXXXXX")"
-  if [[ "$TARGET_MODE" == "contributed" ]]; then
-    local state_path="/var/lib/kuku-relay/contributed-state.json"
-    [[ "$SYSTEMD_MODE" -eq 0 ]] && state_path="${RELAY_STATE_FILE:-./kuku-relay-contributed.json}"
-    reject_newlines "$state_path" "state file path"
-    cat > "$tmp_env" <<EOF
-RELAY_MODE=contributed
-RELAY_HOST=0.0.0.0
-RELAY_PORT=${PORT}
-RELAY_PUBLIC_PORT=${PUBLIC_PORT}
-RELAY_PUBLIC_IP=${PUBLIC_IP}
-KUKU_CLOUD_URL=${CLOUD_URL}
-RELAY_STATE_FILE=${state_path}
-EOF
-    if [[ -n "$ENROLL_TOKEN" ]]; then
-      printf 'KUKU_ENROLL_TOKEN=%s\n' "$ENROLL_TOKEN" >> "$tmp_env"
-    fi
-    if [[ "$NO_AUTO_UPDATE" -eq 1 ]]; then
-      printf 'RELAY_AUTO_UPDATE=false\n' >> "$tmp_env"
-    fi
-  else
-    cat > "$tmp_env" <<EOF
+  cat > "$tmp_env" <<EOF
 RELAY_MODE=self-hosted
 RELAY_HOST=0.0.0.0
 RELAY_PORT=${PORT}
 RELAY_PUBLIC_PORT=${PUBLIC_PORT}
 RELAY_PUBLIC_IP=${PUBLIC_IP}
 KUKU_RELAY_KEY=${ACCESS_KEY}
+RELAY_AUTO_UPDATE=false
 EOF
-    if [[ "$NO_AUTO_UPDATE" -eq 1 ]]; then
-      printf 'RELAY_AUTO_UPDATE=false\n' >> "$tmp_env"
-    fi
-  fi
   if [[ -n "$TLS_CERT_FILE" && -n "$TLS_KEY_FILE" ]]; then
     printf 'RELAY_TLS_CERT=%s\n' "$TLS_CERT_FILE" >> "$tmp_env"
     printf 'RELAY_TLS_KEY=%s\n' "$TLS_KEY_FILE" >> "$tmp_env"
@@ -846,19 +812,12 @@ if [[ "$SYSTEMD_MODE" -eq 1 ]]; then
   mkdir -p /usr/local/bin
   ln -sfn /opt/kuku-relay/bin/kuku-relay /usr/local/bin/kuku-relay
 
-  if [[ "$TARGET_MODE" == "contributed" && "$NO_AUTO_UPDATE" -eq 0 ]]; then
-    chown -R kuku-relay:kuku-relay /opt/kuku-relay/bin
-    chmod 0750 /opt/kuku-relay/bin
-    chmod 0755 /opt/kuku-relay/bin/kuku-relay
-    SYSTEMD_RW_PATHS="/var/lib/kuku-relay /opt/kuku-relay/bin"
-  else
-    chown root:root /opt/kuku-relay/bin /opt/kuku-relay/bin/kuku-relay
-    if [[ -f /opt/kuku-relay/bin/kuku-relay.prev ]]; then
-      chown root:root /opt/kuku-relay/bin/kuku-relay.prev
-    fi
-    chmod 0755 /opt/kuku-relay/bin /opt/kuku-relay/bin/kuku-relay
-    SYSTEMD_RW_PATHS="/var/lib/kuku-relay"
+  chown root:root /opt/kuku-relay/bin /opt/kuku-relay/bin/kuku-relay
+  if [[ -f /opt/kuku-relay/bin/kuku-relay.prev ]]; then
+    chown root:root /opt/kuku-relay/bin/kuku-relay.prev
   fi
+  chmod 0755 /opt/kuku-relay/bin /opt/kuku-relay/bin/kuku-relay
+  SYSTEMD_RW_PATHS="/var/lib/kuku-relay"
 
   install -d -m 0750 -o kuku-relay -g kuku-relay /var/lib/kuku-relay
   install -d -m 0750 -o root -g kuku-relay /etc/kuku-relay
@@ -994,24 +953,11 @@ if [[ "$NO_AUTO_UPDATE" -eq 1 ]]; then
   export RELAY_AUTO_UPDATE="false"
   CMD_ARGS+=(--no-auto-update)
 fi
-if [[ "$TARGET_MODE" == "contributed" ]]; then
-  export RELAY_MODE="contributed"
-  export KUKU_CLOUD_URL="$CLOUD_URL"
-  STATE_FILE_LOCAL="${RELAY_STATE_FILE:-./kuku-relay-contributed.json}"
-  if [[ -n "$REQ_ENROLL_TOKEN" && -f "$STATE_FILE_LOCAL" ]]; then
-    mv -f "$STATE_FILE_LOCAL" "${STATE_FILE_LOCAL}.bak.$(date +%s)"
-  fi
-  CMD_ARGS+=(--cloud-url "$CLOUD_URL" --state-file "$STATE_FILE_LOCAL")
-  if [[ -n "$ENROLL_TOKEN" ]]; then
-    export KUKU_ENROLL_TOKEN="$ENROLL_TOKEN"
-    CMD_ARGS+=(--enroll-token "$ENROLL_TOKEN")
-  fi
-else
-  export RELAY_MODE="self-hosted"
-  export KUKU_RELAY_KEY="$ACCESS_KEY"
-  unset KUKU_ENROLL_TOKEN KUKU_ENROLLMENT_TOKEN RELAY_STATE_FILE || true
-  CMD_ARGS+=(--self-hosted --key "$ACCESS_KEY")
-fi
+export RELAY_MODE="self-hosted"
+export RELAY_AUTO_UPDATE="false"
+export KUKU_RELAY_KEY="$ACCESS_KEY"
+unset KUKU_ENROLL_TOKEN KUKU_ENROLLMENT_TOKEN KUKU_CLOUD_URL KUKU_CLOUD_BASE_URL RELAY_STATE_FILE || true
+CMD_ARGS+=(--self-hosted --key "$ACCESS_KEY")
 
 if [[ "$DAEMON_MODE" -eq 1 ]]; then
   LOG_FILE="${KUKU_RELAY_LOG:-${HOME}/.kuku-relay.log}"
