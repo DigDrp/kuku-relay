@@ -18,6 +18,8 @@ All release binaries and container images in [GitHub Releases](https://github.co
   <img src="./assets/relay-topology.svg" alt="KuKu Relay Zero-Knowledge Dual-Channel Architecture" width="860" />
 </p>
 
+> **Private Edition branch:** This `private-edition` branch is self-hosted only. The default Cargo build forces Private Self-Hosted Mode, rejects community enrollment, ignores stale contributed-node state, and disables automatic updates. KuKu Cloud, official account services, and official relay fallback are not part of this branch. See [Private Edition build and deployment](./docs/PRIVATE-EDITION.md). Do not use the upstream `kukuvm/kuku-relay` installer or images for this branch.
+
 ---
 
 ## Key Capabilities
