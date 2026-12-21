@@ -20,22 +20,15 @@ RUN chmod 0755 /opt/kuku-relay/bin/kuku-relay \
     && ln -sfn /opt/kuku-relay/bin/kuku-relay /usr/local/bin/kuku-relay
 USER kuku
 
-# Private Self-Hosted Mode (default, auto_update_enabled = false): set KUKU_RELAY_KEY (or RELAY_MODE=self-hosted)
-# Community Contributed Mode (dual-signed auto_update_enabled = true by default; pass RELAY_AUTO_UPDATE=false to lock OFF):
-#   mount -v kuku-relay-state:/data and set:
-#   KUKU_ENROLL_TOKEN=<single-use-token>
-#   KUKU_CLOUD_URL=https://control-remote.kukuvm.com (optional; defaults to https://control-remote.kukuvm.com)
-#   RELAY_STATE_FILE=/data/contributed-state.json
+# Private Edition: self-hosted only; no community enrollment, cloud control plane, or auto-updater.
+# Supply KUKU_RELAY_KEY (>= 8 characters) at runtime.
 ENV RELAY_HOST=0.0.0.0 \
     RELAY_PORT=17690 \
     RELAY_PUBLIC_IP= \
-    RELAY_MODE= \
-    RELAY_AUTO_UPDATE= \
+    RELAY_MODE=self-hosted \
+    RELAY_AUTO_UPDATE=false \
     KUKU_RELAY_KEY= \
     KUKU_RELAY_PUBKEY= \
-    KUKU_ENROLL_TOKEN= \
-    KUKU_CLOUD_URL= \
-    RELAY_STATE_FILE= \
     RELAY_TLS_CERT_DIR= \
     RELAY_TLS_CERT= \
     RELAY_TLS_KEY=
