@@ -95,13 +95,13 @@ RELAY_PORT=17690 KUKU_RELAY_KEY=你的密钥 bash scripts/docker-start.sh --upgr
 
 ```bash
 # 彻底卸载：停止并移除 systemd 服务、后台守护进程、二进制、/etc/kuku-relay、/var/lib/kuku-relay、kuku-relay 用户及同名 Docker 容器/卷
-curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/uninstall.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/DigDrp/kuku-relay/private-edition/scripts/uninstall.sh | sudo bash
 
 # 仅卸载程序与服务，保留配置文件与访问密钥（便于后续重装直接复用）
-curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/uninstall.sh | sudo bash -s -- --keep-config
+curl -fsSL https://raw.githubusercontent.com/DigDrp/kuku-relay/private-edition/scripts/uninstall.sh | sudo bash -s -- --keep-config
 
 # 预览将要清理的项目而不做实际修改（--dry-run）；或追加 --purge 同步删除本地 Docker 镜像
-curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/uninstall.sh | sudo bash -s -- --dry-run
+curl -fsSL https://raw.githubusercontent.com/DigDrp/kuku-relay/private-edition/scripts/uninstall.sh | sudo bash -s -- --dry-run
 
 # 也可通过 install.sh --uninstall 触发同等清理
 curl -fsSL https://raw.githubusercontent.com/DigDrp/kuku-relay/private-edition/scripts/install.sh | sudo bash -s -- --uninstall
