@@ -6,8 +6,8 @@ set -euo pipefail
 # Open-Source Community Contributed Mode (--enroll-token), with mandatory
 # SHA-256 verification and GitHub Releases -> official mirror fallback.
 
-REPO_SLUG="${KUKU_RELAY_REPO:-kukuvm/kuku-relay}"
-MIRROR_BASE="${KUKU_RELAY_MIRROR:-https://downloads.kukuvm.com/kuku-relay}"
+REPO_SLUG="${KUKU_RELAY_REPO:-DigDrp/kuku-relay}"
+MIRROR_BASE="${KUKU_RELAY_MIRROR:-}"
 MIRROR_BASE="${MIRROR_BASE%/}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." 2>/dev/null && pwd || pwd)"
@@ -95,6 +95,21 @@ EOF
     *) echo "Unknown option: $1" >&2; exit 1 ;;
   esac
 done
+
+if [[ -n "$CLI_ENROLL_TOKEN" || -n "${KUKU_ENROLL_TOKEN:-}" || -n "${KUKU_ENROLLMENT_TOKEN:-}" ]]; then
+  echo "ERROR: Community enrollment is not supported by this Private Edition installer." >&2
+  exit 1
+fi
+if [[ "$CLI_AUTO_UPDATE_EXPLICIT" -eq 1 && "$CLI_NO_AUTO_UPDATE" -eq 0 ]]; then
+  echo "ERROR: Automatic updates cannot be enabled in the Private Edition installer." >&2
+  exit 1
+fi
+if [[ "$(printf '%s' "${RELAY_AUTO_UPDATE:-}" | tr '[:upper:]' '[:lower:]')" =~ ^(1|true|yes|on)$ ]]; then
+  echo "ERROR: RELAY_AUTO_UPDATE=true is not supported by the Private Edition installer." >&2
+  exit 1
+fi
+CLI_SELF_HOSTED=1
+CLI_NO_AUTO_UPDATE=1
 
 run_inline_uninstall() {
   local container_name="${KUKU_RELAY_CONTAINER:-kuku-relay}"
@@ -552,32 +567,537 @@ version_gt() {
 download_verified_binary() {
   local plat="$1" dest_bin="$2"
   local gh_url="https://github.com/${REPO_SLUG}/releases/latest/download/kuku-relay-${plat}"
-  local mirror_url="${MIRROR_BASE}/kuku-relay-${plat}"
-  local sha_re='^[0-9a-f]{64}$'
-  local tmp_bin tmp_sha src_url next_url exp_sha act_sha gh_json="" gh_ver="" mir_json="" mir_ver="" source_pref=""
-  local -a src_candidates=("$gh_url" "$mirror_url")
-  local idx
+  local mirror_url=""
+  local sha_re='^[0-9a-f]{64}
 
-  source_pref="$(printf '%s' "${KUKU_RELAY_SOURCE:-auto}" | tr '[:upper:]' '[:lower:]')"
-  if [[ "$source_pref" == "mirror" ]]; then
-    src_candidates=("$mirror_url" "$gh_url")
-  elif [[ "$source_pref" != "github" ]]; then
-    gh_json="$(curl -fsSL --connect-timeout 4 --max-time 8 "https://api.github.com/repos/${REPO_SLUG}/releases/latest" 2>/dev/null || true)"
-    gh_ver="$(printf '%s' "$gh_json" | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
-    if [[ -z "$gh_ver" ]]; then
-      echo "GitHub Releases API unreachable; preferring official mirror (${MIRROR_BASE}) first." >&2
-      src_candidates=("$mirror_url" "$gh_url")
-    else
-      mir_json="$(curl -fsSL --connect-timeout 4 --max-time 8 "${MIRROR_BASE}/version.json" 2>/dev/null || true)"
-      mir_ver="$(printf '%s' "$mir_json" | sed -n 's/.*"version":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
-      if [[ -z "$mir_ver" ]]; then
-        mir_ver="$(printf '%s' "$mir_json" | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
+  tmp_bin="$(mktemp "${INSTALL_DIR}/.kuku-relay.XXXXXX")"
+  tmp_sha="$(mktemp)"
+
+  for ((idx = 0; idx < ${#src_candidates[@]}; idx++)); do
+    src_url="${src_candidates[$idx]}"
+    next_url=""
+    if (( idx + 1 < ${#src_candidates[@]} )); then
+      next_url="${src_candidates[$((idx + 1))]}"
+      [[ "$next_url" == "$src_url" ]] && next_url=""
+    fi
+
+    echo "Downloading release binary: ${src_url} ..."
+    if curl -fsSL --connect-timeout 8 --max-time 180 --speed-time 20 --speed-limit 1024 "$src_url" -o "$tmp_bin" 2>/dev/null \
+      && curl -fsSL --connect-timeout 8 --max-time 30 "${src_url}.sha256" -o "$tmp_sha" 2>/dev/null; then
+      exp_sha="$(awk '{print $1}' "$tmp_sha" | tr '[:upper:]' '[:lower:]' | head -n 1)"
+      act_sha="$(sha256_file "$tmp_bin" | tr '[:upper:]' '[:lower:]')"
+      if [[ ! "$exp_sha" =~ $sha_re ]]; then
+        echo "WARN: Invalid .sha256 format from ${src_url}.sha256; rejecting." >&2
+        if [[ -n "$next_url" ]]; then
+          echo "Falling back to ${next_url} ..." >&2
+          continue
+        fi
+        rm -f "$tmp_bin" "$tmp_sha"
+        echo "ERROR: Mandatory SHA-256 verification failed (invalid checksum manifest). Aborting." >&2
+        exit 1
       fi
-      if [[ -n "$mir_ver" ]] && version_gt "$mir_ver" "$gh_ver"; then
-        echo "Official mirror (${mir_ver}) is newer than GitHub Releases (${gh_ver}); preferring mirror first." >&2
-        src_candidates=("$mirror_url" "$gh_url")
+      if [[ "$exp_sha" != "$act_sha" ]]; then
+        rm -f "$tmp_bin" "$tmp_sha"
+        echo "ERROR: SHA-256 checksum mismatch for ${src_url} (expected ${exp_sha}, got ${act_sha})! Failing closed." >&2
+        exit 1
+      fi
+      rm -f "$tmp_sha"
+      echo "SHA-256 verified (${act_sha})."
+      chmod 0755 "$tmp_bin"
+      if ! "$tmp_bin" --version >/dev/null 2>&1; then
+        if [[ -n "$next_url" ]]; then
+          echo "WARN: Downloaded binary from ${src_url} cannot execute on this OS/libc; trying fallback source..." >&2
+        else
+          echo "WARN: Downloaded binary from ${src_url} cannot execute on this OS/libc." >&2
+        fi
+        continue
+      fi
+      mv -f "$tmp_bin" "$dest_bin"
+      return 0
+    fi
+    if [[ -n "$next_url" ]]; then
+      echo "Source ${src_url} unreachable or not yet published; falling back to ${next_url} ..." >&2
+    fi
+  done
+
+  rm -f "$tmp_bin" "$tmp_sha"
+  echo "ERROR: Failed to download and verify kuku-relay-${plat} from the configured release sources." >&2
+  exit 1
+}
+
+# Safely parse existing env file without `source` (prevents arbitrary command execution)
+SAVED_MODE=""
+SAVED_PORT=""
+SAVED_PUBLIC_PORT=""
+SAVED_PUBLIC_IP=""
+SAVED_KEY=""
+SAVED_ENROLL_TOKEN=""
+SAVED_CLOUD_URL=""
+SAVED_AUTO_UPDATE=""
+SAVED_TLS_CERT_DIR=""
+SAVED_TLS_CERT=""
+SAVED_TLS_KEY=""
+
+load_env_file_safe() {
+  local env_file="$1"
+  [[ -f "$env_file" ]] || return 0
+  local line key val
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    [[ -z "$line" || "$line" =~ ^[[:space:]]*# ]] && continue
+    [[ "$line" == *=* ]] || continue
+    key="${line%%=*}"
+    val="${line#*=}"
+    key="${key#"${key%%[![:space:]]*}"}"
+    key="${key%"${key##*[![:space:]]}"}"
+    case "$key" in
+      RELAY_MODE) SAVED_MODE="$val" ;;
+      RELAY_PORT) SAVED_PORT="$val" ;;
+      RELAY_PUBLIC_PORT) SAVED_PUBLIC_PORT="$val" ;;
+      RELAY_PUBLIC_IP) SAVED_PUBLIC_IP="$val" ;;
+      RELAY_AUTO_UPDATE) SAVED_AUTO_UPDATE="$val" ;;
+      RELAY_TLS_CERT_DIR) SAVED_TLS_CERT_DIR="$val" ;;
+      RELAY_TLS_CERT) SAVED_TLS_CERT="$val" ;;
+      RELAY_TLS_KEY) SAVED_TLS_KEY="$val" ;;
+      KUKU_RELAY_KEY|SELF_HOSTED_ACCESS_KEY) [[ -z "$SAVED_KEY" ]] && SAVED_KEY="$val" ;;
+      KUKU_ENROLL_TOKEN|KUKU_ENROLLMENT_TOKEN) [[ -z "$SAVED_ENROLL_TOKEN" ]] && SAVED_ENROLL_TOKEN="$val" ;;
+      KUKU_CLOUD_URL|KUKU_CLOUD_BASE_URL) [[ -z "$SAVED_CLOUD_URL" ]] && SAVED_CLOUD_URL="$val" ;;
+    esac
+  done < "$env_file"
+}
+
+BIN_PATH=""
+if [[ "$BUILD_FROM_SOURCE" -eq 1 ]]; then
+  if [[ ! -f "${REPO_ROOT}/Cargo.toml" ]] || ! command -v cargo >/dev/null 2>&1; then
+    echo "ERROR: --build-from-source requires a cloned repository and Rust cargo." >&2
+    exit 1
+  fi
+  echo "Building kuku-relay from source (--build-from-source)..."
+  (cd "$REPO_ROOT" && cargo build --release --locked)
+  BIN_PATH="${REPO_ROOT}/target/release/kuku-relay"
+else
+  for candidate in \
+    "/opt/kuku-relay/bin/kuku-relay" \
+    "/usr/local/bin/kuku-relay" \
+    "$(command -v kuku-relay 2>/dev/null || true)" \
+    "${HOME}/.local/bin/kuku-relay"; do
+    if [[ -n "$candidate" && -x "$candidate" ]]; then
+      if "$candidate" --version >/dev/null 2>&1; then
+        BIN_PATH="$candidate"
+        break
+      else
+        echo "WARN: Existing binary ${candidate} failed runtime check (e.g. legacy GLIBC mismatch); re-downloading static release binary..." >&2
       fi
     fi
+  done
+
+  if [[ -z "$BIN_PATH" ]]; then
+    PLAT="$(detect_platform)"
+    if [[ "$PLAT" == unsupported:* ]]; then
+      echo "ERROR: Unsupported OS/arch ($PLAT). Clone the repo and pass --build-from-source." >&2
+      exit 1
+    fi
+    if [[ "$SYSTEMD_MODE" -eq 1 || "$(id -u)" -eq 0 ]]; then
+      INSTALL_DIR="/opt/kuku-relay/bin"
+      mkdir -p /opt/kuku-relay "$INSTALL_DIR" /usr/local/bin
+      chmod 0755 /opt/kuku-relay "$INSTALL_DIR"
+      BIN_PATH="${INSTALL_DIR}/kuku-relay"
+      download_verified_binary "$PLAT" "$BIN_PATH"
+      ln -sfn /opt/kuku-relay/bin/kuku-relay /usr/local/bin/kuku-relay
+    else
+      INSTALL_DIR="${HOME}/.local/bin"
+      mkdir -p "$INSTALL_DIR"
+      BIN_PATH="${INSTALL_DIR}/kuku-relay"
+      download_verified_binary "$PLAT" "$BIN_PATH"
+    fi
+  fi
+fi
+
+if [[ "$SYSTEMD_MODE" -eq 1 ]]; then
+  if [[ -f "/etc/kuku-relay/kuku-relay.env" ]]; then
+    load_env_file_safe "/etc/kuku-relay/kuku-relay.env"
+  elif [[ -f "/etc/kuku-relay/relay.env" ]]; then
+    load_env_file_safe "/etc/kuku-relay/relay.env"
+  fi
+fi
+
+ENV_RELAY_MODE="$(printf '%s' "${RELAY_MODE:-}" | tr '[:upper:]' '[:lower:]')"
+FORCE_SELF_HOSTED="$CLI_SELF_HOSTED"
+if [[ -z "$CLI_ENROLL_TOKEN" && ( "$ENV_RELAY_MODE" == "self-hosted" || "$ENV_RELAY_MODE" == "self_hosted" ) ]]; then
+  FORCE_SELF_HOSTED=1
+fi
+
+REQ_ENROLL_TOKEN=""
+if [[ "$FORCE_SELF_HOSTED" -eq 0 ]]; then
+  REQ_ENROLL_TOKEN="${CLI_ENROLL_TOKEN:-${KUKU_ENROLL_TOKEN:-${KUKU_ENROLLMENT_TOKEN:-}}}"
+fi
+
+TARGET_MODE="self-hosted"
+ENROLL_TOKEN=""
+if [[ "$FORCE_SELF_HOSTED" -eq 1 ]]; then
+  TARGET_MODE="self-hosted"
+elif [[ -n "$REQ_ENROLL_TOKEN" ]]; then
+  TARGET_MODE="contributed"
+  ENROLL_TOKEN="$REQ_ENROLL_TOKEN"
+elif [[ -n "$CLI_KEY" ]]; then
+  TARGET_MODE="self-hosted"
+elif [[ "$SYSTEMD_MODE" -eq 1 ]] && { [[ -f "/var/lib/kuku-relay/contributed-state.json" ]] || [[ "$SAVED_MODE" == "contributed" ]] || [[ -n "$SAVED_ENROLL_TOKEN" ]]; }; then
+  TARGET_MODE="contributed"
+  ENROLL_TOKEN="$SAVED_ENROLL_TOKEN"
+fi
+
+ENV_AUTO_UPDATE="$(printf '%s' "${RELAY_AUTO_UPDATE:-}" | tr '[:upper:]' '[:lower:]')"
+SAVED_AUTO_UPDATE_LC="$(printf '%s' "${SAVED_AUTO_UPDATE:-}" | tr '[:upper:]' '[:lower:]')"
+NO_AUTO_UPDATE=0
+if [[ "$CLI_NO_AUTO_UPDATE" -eq 1 ]]; then
+  NO_AUTO_UPDATE=1
+elif [[ "$CLI_AUTO_UPDATE_EXPLICIT" -eq 1 ]]; then
+  NO_AUTO_UPDATE=0
+elif [[ "$ENV_AUTO_UPDATE" == "false" || "$ENV_AUTO_UPDATE" == "0" || "$ENV_AUTO_UPDATE" == "no" || "$ENV_AUTO_UPDATE" == "off" ]]; then
+  NO_AUTO_UPDATE=1
+elif [[ "$TARGET_MODE" == "contributed" && -z "$REQ_ENROLL_TOKEN" && ( "$SAVED_AUTO_UPDATE_LC" == "false" || "$SAVED_AUTO_UPDATE_LC" == "0" || "$SAVED_AUTO_UPDATE_LC" == "no" || "$SAVED_AUTO_UPDATE_LC" == "off" ) ]]; then
+  NO_AUTO_UPDATE=1
+fi
+
+PORT="${CLI_PORT:-${RELAY_PORT:-${SAVED_PORT:-$(pick_random_high_port)}}}"
+validate_port "$PORT" "listen port"
+
+PUBLIC_PORT="${CLI_PUBLIC_PORT:-${RELAY_PUBLIC_PORT:-${SAVED_PUBLIC_PORT:-$PORT}}}"
+validate_port "$PUBLIC_PORT" "public port"
+
+PUBLIC_IP="${CLI_PUBLIC_IP:-${RELAY_PUBLIC_IP:-${SAVED_PUBLIC_IP:-$(detect_default_ip)}}}"
+validate_public_ip "$PUBLIC_IP"
+
+CLOUD_URL="${CLI_CLOUD_URL:-${KUKU_CLOUD_URL:-${KUKU_CLOUD_BASE_URL:-${SAVED_CLOUD_URL:-https://control-remote.kukuvm.com}}}}"
+CLOUD_URL="${CLOUD_URL%/}"
+
+TLS_CERT_DIR="${CLI_TLS_CERT_DIR:-${RELAY_TLS_CERT_DIR:-${SAVED_TLS_CERT_DIR:-}}}"
+TLS_CERT_FILE="${CLI_TLS_CERT:-${RELAY_TLS_CERT:-${SAVED_TLS_CERT:-}}}"
+TLS_KEY_FILE="${CLI_TLS_KEY:-${RELAY_TLS_KEY:-${SAVED_TLS_KEY:-}}}"
+reject_newlines "$TLS_CERT_DIR" "TLS cert directory"
+reject_newlines "$TLS_CERT_FILE" "TLS cert file"
+reject_newlines "$TLS_KEY_FILE" "TLS key file"
+if [[ -n "$TLS_CERT_FILE" || -n "$TLS_KEY_FILE" ]] && [[ -z "$TLS_CERT_FILE" || -z "$TLS_KEY_FILE" ]]; then
+  echo "ERROR: --tls-cert and --tls-key must be provided together." >&2
+  exit 1
+fi
+
+ACCESS_KEY=""
+if [[ "$TARGET_MODE" == "contributed" ]]; then
+  if [[ -n "$ENROLL_TOKEN" ]]; then
+    validate_enroll_token "$ENROLL_TOKEN"
+  elif [[ ! -f "/var/lib/kuku-relay/contributed-state.json" ]]; then
+    echo "ERROR: Community Contributed Mode requires --enroll-token <TOKEN>." >&2
+    exit 1
+  fi
+  validate_cloud_url "$CLOUD_URL"
+else
+  ACCESS_KEY="${CLI_KEY:-${KUKU_RELAY_KEY:-${SELF_HOSTED_ACCESS_KEY:-${SAVED_KEY:-$(generate_key)}}}}"
+  validate_access_key "$ACCESS_KEY"
+fi
+
+write_env_file() {
+  local target="$1"
+  local target_dir tmp_env
+  target_dir="$(dirname "$target")"
+  mkdir -p "$target_dir"
+  tmp_env="$(umask 077 && mktemp "${target_dir}/.kuku-relay-env.XXXXXX")"
+  if [[ "$TARGET_MODE" == "contributed" ]]; then
+    local state_path="/var/lib/kuku-relay/contributed-state.json"
+    [[ "$SYSTEMD_MODE" -eq 0 ]] && state_path="${RELAY_STATE_FILE:-./kuku-relay-contributed.json}"
+    reject_newlines "$state_path" "state file path"
+    cat > "$tmp_env" <<EOF
+RELAY_MODE=contributed
+RELAY_HOST=0.0.0.0
+RELAY_PORT=${PORT}
+RELAY_PUBLIC_PORT=${PUBLIC_PORT}
+RELAY_PUBLIC_IP=${PUBLIC_IP}
+KUKU_CLOUD_URL=${CLOUD_URL}
+RELAY_STATE_FILE=${state_path}
+EOF
+    if [[ -n "$ENROLL_TOKEN" ]]; then
+      printf 'KUKU_ENROLL_TOKEN=%s\n' "$ENROLL_TOKEN" >> "$tmp_env"
+    fi
+    if [[ "$NO_AUTO_UPDATE" -eq 1 ]]; then
+      printf 'RELAY_AUTO_UPDATE=false\n' >> "$tmp_env"
+    fi
+  else
+    cat > "$tmp_env" <<EOF
+RELAY_MODE=self-hosted
+RELAY_HOST=0.0.0.0
+RELAY_PORT=${PORT}
+RELAY_PUBLIC_PORT=${PUBLIC_PORT}
+RELAY_PUBLIC_IP=${PUBLIC_IP}
+KUKU_RELAY_KEY=${ACCESS_KEY}
+EOF
+    if [[ "$NO_AUTO_UPDATE" -eq 1 ]]; then
+      printf 'RELAY_AUTO_UPDATE=false\n' >> "$tmp_env"
+    fi
+  fi
+  if [[ -n "$TLS_CERT_FILE" && -n "$TLS_KEY_FILE" ]]; then
+    printf 'RELAY_TLS_CERT=%s\n' "$TLS_CERT_FILE" >> "$tmp_env"
+    printf 'RELAY_TLS_KEY=%s\n' "$TLS_KEY_FILE" >> "$tmp_env"
+  elif [[ -n "$TLS_CERT_DIR" ]]; then
+    printf 'RELAY_TLS_CERT_DIR=%s\n' "$TLS_CERT_DIR" >> "$tmp_env"
+  fi
+  chmod 0600 "$tmp_env"
+  mv -f "$tmp_env" "$target"
+}
+
+if [[ -n "$SAVE_ENV_PATH" ]]; then
+  reject_newlines "$SAVE_ENV_PATH" "save-env path"
+  write_env_file "$SAVE_ENV_PATH"
+fi
+
+if [[ "$SYSTEMD_MODE" -eq 1 ]]; then
+  if [[ "$(id -u)" -ne 0 ]]; then
+    echo "ERROR: --systemd requires root privileges (sudo)." >&2
+    exit 1
+  fi
+
+  if ! id -u kuku-relay >/dev/null 2>&1; then
+    NOLOGIN_SHELL="$(command -v nologin || echo /usr/sbin/nologin)"
+    [[ -x "$NOLOGIN_SHELL" ]] || NOLOGIN_SHELL="/bin/false"
+    useradd --system --user-group --no-create-home --home-dir /var/lib/kuku-relay --shell "$NOLOGIN_SHELL" kuku-relay
+  fi
+
+  install -d -m 0755 -o root -g root /opt/kuku-relay
+  install -d -m 0755 /opt/kuku-relay/bin
+  REAL_SRC="$(readlink -f "$BIN_PATH" 2>/dev/null || printf '%s' "$BIN_PATH")"
+  if [[ "$REAL_SRC" != "/opt/kuku-relay/bin/kuku-relay" ]]; then
+    cp -f "$REAL_SRC" /opt/kuku-relay/bin/.kuku-relay.install.tmp
+    chmod 0755 /opt/kuku-relay/bin/.kuku-relay.install.tmp
+    mv -f /opt/kuku-relay/bin/.kuku-relay.install.tmp /opt/kuku-relay/bin/kuku-relay
+  fi
+  BIN_PATH="/opt/kuku-relay/bin/kuku-relay"
+  mkdir -p /usr/local/bin
+  ln -sfn /opt/kuku-relay/bin/kuku-relay /usr/local/bin/kuku-relay
+
+  if [[ "$TARGET_MODE" == "contributed" && "$NO_AUTO_UPDATE" -eq 0 ]]; then
+    chown -R kuku-relay:kuku-relay /opt/kuku-relay/bin
+    chmod 0750 /opt/kuku-relay/bin
+    chmod 0755 /opt/kuku-relay/bin/kuku-relay
+    SYSTEMD_RW_PATHS="/var/lib/kuku-relay /opt/kuku-relay/bin"
+  else
+    chown root:root /opt/kuku-relay/bin /opt/kuku-relay/bin/kuku-relay
+    if [[ -f /opt/kuku-relay/bin/kuku-relay.prev ]]; then
+      chown root:root /opt/kuku-relay/bin/kuku-relay.prev
+    fi
+    chmod 0755 /opt/kuku-relay/bin /opt/kuku-relay/bin/kuku-relay
+    SYSTEMD_RW_PATHS="/var/lib/kuku-relay"
+  fi
+
+  install -d -m 0750 -o kuku-relay -g kuku-relay /var/lib/kuku-relay
+  install -d -m 0750 -o root -g kuku-relay /etc/kuku-relay
+  if [[ -n "$TLS_CERT_DIR" && ( "$TLS_CERT_DIR" == "/etc/kuku-relay/certs" || "$TLS_CERT_DIR" == /etc/kuku-relay/* ) ]]; then
+    install -d -m 0750 -o root -g kuku-relay "$TLS_CERT_DIR"
+  fi
+
+  TS="$(date +%s)"
+  if [[ "$TARGET_MODE" == "self-hosted" ]]; then
+    if [[ -f "/var/lib/kuku-relay/contributed-state.json" ]]; then
+      systemctl stop kuku-relay.service 2>/dev/null || true
+      BACKUP_STATE="/var/lib/kuku-relay/contributed-state.json.bak.${TS}"
+      mv -f /var/lib/kuku-relay/contributed-state.json "$BACKUP_STATE"
+      chmod 0600 "$BACKUP_STATE"
+      chown kuku-relay:kuku-relay "$BACKUP_STATE"
+      echo "Backed up previous contributed credentials to ${BACKUP_STATE} (clean switch to Self-Hosted Mode)."
+    fi
+    if [[ -f "/etc/kuku-relay/relay.env" ]]; then
+      mv -f /etc/kuku-relay/relay.env "/etc/kuku-relay/relay.env.bak.${TS}"
+    fi
+  else
+    # If a fresh enrollment token was explicitly supplied, archive stale state so enrollment runs cleanly
+    if [[ -n "$REQ_ENROLL_TOKEN" && -f "/var/lib/kuku-relay/contributed-state.json" ]]; then
+      systemctl stop kuku-relay.service 2>/dev/null || true
+      BACKUP_STATE="/var/lib/kuku-relay/contributed-state.json.bak.${TS}"
+      mv -f /var/lib/kuku-relay/contributed-state.json "$BACKUP_STATE"
+      chmod 0600 "$BACKUP_STATE"
+      chown kuku-relay:kuku-relay "$BACKUP_STATE"
+      echo "Archived previous contributed state to ${BACKUP_STATE} before enrolling new token."
+    elif [[ -f "/var/lib/kuku-relay/contributed-state.json" ]]; then
+      chown kuku-relay:kuku-relay /var/lib/kuku-relay/contributed-state.json
+      chmod 0600 /var/lib/kuku-relay/contributed-state.json
+    fi
+    if [[ -f "/etc/kuku-relay/relay.env" ]]; then
+      mv -f /etc/kuku-relay/relay.env "/etc/kuku-relay/relay.env.bak.${TS}"
+    fi
+  fi
+
+  write_env_file "/etc/kuku-relay/kuku-relay.env"
+
+  SYSTEMD_PROTECT_HOME="yes"
+  for tls_p in "${TLS_CERT_DIR:-}" "${TLS_CERT_FILE:-}" "${TLS_KEY_FILE:-}"; do
+    case "$tls_p" in
+      /root|/root/*|/home|/home/*)
+        SYSTEMD_PROTECT_HOME="read-only"
+        break
+        ;;
+    esac
+  done
+
+  cat > /etc/systemd/system/kuku-relay.service <<EOF
+[Unit]
+Description=KuKu Relay High-Performance Dual-Channel Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=kuku-relay
+Group=kuku-relay
+WorkingDirectory=/var/lib/kuku-relay
+EnvironmentFile=/etc/kuku-relay/kuku-relay.env
+ExecStart=/opt/kuku-relay/bin/kuku-relay
+Restart=always
+RestartSec=3
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=${SYSTEMD_PROTECT_HOME}
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ReadWritePaths=${SYSTEMD_RW_PATHS}
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+  systemctl daemon-reload
+  systemctl enable kuku-relay.service >/dev/null 2>&1 || true
+  systemctl restart kuku-relay.service
+  HEALTH_OK=0
+  for _ in $(seq 1 30); do
+    if curl -fsS "http://127.0.0.1:${PORT}/healthz" >/dev/null 2>&1; then
+      HEALTH_OK=1
+      break
+    fi
+    sleep 0.2
+  done
+  journalctl -u kuku-relay.service -n 28 --no-pager || true
+  if [[ "$HEALTH_OK" -ne 1 ]] || ! systemctl is-active --quiet kuku-relay.service; then
+    echo "ERROR: kuku-relay.service failed to pass health check on 127.0.0.1:${PORT}/healthz." >&2
+    exit 1
+  fi
+  if [[ "$TARGET_MODE" == "self-hosted" ]]; then
+    WS_SCHEME="ws"
+    if [[ -n "${TLS_CERT_DIR:-}" ]] || [[ -n "${TLS_CERT_FILE:-}${RELAY_TLS_CERT_PEM:-}" && -n "${TLS_KEY_FILE:-}${RELAY_TLS_KEY_PEM:-}" ]]; then
+      WS_SCHEME="wss"
+    fi
+    WS_URL="${WS_SCHEME}://${PUBLIC_IP}:${PUBLIC_PORT}"
+    PUBKEY_OPT="${KUKU_RELAY_PUBKEY:-${SELF_HOSTED_PUBKEY_HEX:-}}"
+    IMPORT_CODE="$(build_import_code "$WS_URL" "$ACCESS_KEY" "$PUBKEY_OPT")"
+    echo
+    echo "========================================================================"
+    echo "  KuKu Relay Client Quick-Import Summary"
+    echo "========================================================================"
+    echo "  WS URL          : ${WS_URL}"
+    echo "  Access Key      : ${ACCESS_KEY}"
+    echo "  Import Code     : ${IMPORT_CODE}"
+    echo "                    (Copy & paste directly into KuKu Remote -> Import Relay Code)"
+    echo "  Uninstall       : curl -fsSL https://raw.githubusercontent.com/DigDrp/kuku-relay/private-edition/scripts/uninstall.sh | sudo bash"
+    echo "========================================================================"
+    echo
+  fi
+  exit 0
+fi
+
+export RELAY_HOST="${RELAY_HOST:-0.0.0.0}"
+export RELAY_PORT="$PORT"
+export RELAY_PUBLIC_PORT="$PUBLIC_PORT"
+export RELAY_PUBLIC_IP="$PUBLIC_IP"
+
+CMD_ARGS=(--port "$PORT" --public-port "$PUBLIC_PORT" --public-ip "$PUBLIC_IP" --self-hosted --no-auto-update)
+if [[ -n "$TLS_CERT_FILE" && -n "$TLS_KEY_FILE" ]]; then
+  CMD_ARGS+=(--tls-cert "$TLS_CERT_FILE" --tls-key "$TLS_KEY_FILE")
+elif [[ -n "$TLS_CERT_DIR" ]]; then
+  CMD_ARGS+=(--tls-cert-dir "$TLS_CERT_DIR")
+fi
+if [[ "$NO_AUTO_UPDATE" -eq 1 ]]; then
+  export RELAY_AUTO_UPDATE="false"
+  CMD_ARGS+=(--no-auto-update)
+fi
+if [[ "$TARGET_MODE" == "contributed" ]]; then
+  export RELAY_MODE="contributed"
+  export KUKU_CLOUD_URL="$CLOUD_URL"
+  STATE_FILE_LOCAL="${RELAY_STATE_FILE:-./kuku-relay-contributed.json}"
+  if [[ -n "$REQ_ENROLL_TOKEN" && -f "$STATE_FILE_LOCAL" ]]; then
+    mv -f "$STATE_FILE_LOCAL" "${STATE_FILE_LOCAL}.bak.$(date +%s)"
+  fi
+  CMD_ARGS+=(--cloud-url "$CLOUD_URL" --state-file "$STATE_FILE_LOCAL")
+  if [[ -n "$ENROLL_TOKEN" ]]; then
+    export KUKU_ENROLL_TOKEN="$ENROLL_TOKEN"
+    CMD_ARGS+=(--enroll-token "$ENROLL_TOKEN")
+  fi
+else
+  export RELAY_MODE="self-hosted"
+  export KUKU_RELAY_KEY="$ACCESS_KEY"
+  unset KUKU_ENROLL_TOKEN KUKU_ENROLLMENT_TOKEN RELAY_STATE_FILE || true
+  CMD_ARGS+=(--self-hosted --key "$ACCESS_KEY")
+fi
+
+if [[ "$DAEMON_MODE" -eq 1 ]]; then
+  LOG_FILE="${KUKU_RELAY_LOG:-${HOME}/.kuku-relay.log}"
+  PID_FILE="${KUKU_RELAY_PID:-${HOME}/.kuku-relay.pid}"
+  if [[ -f "$PID_FILE" ]] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
+    echo "Stopping previous instance (PID $(cat "$PID_FILE"))..."
+    kill "$(cat "$PID_FILE")" || true
+    sleep 1
+  fi
+  nohup "$BIN_PATH" "${CMD_ARGS[@]}" > "$LOG_FILE" 2>&1 &
+  NEW_PID=$!
+  echo "$NEW_PID" > "$PID_FILE"
+  for _ in $(seq 1 30); do
+    if curl -fsS "http://127.0.0.1:${PORT}/healthz" >/dev/null 2>&1; then
+      break
+    fi
+    sleep 0.2
+  done
+  cat "$LOG_FILE"
+  if [[ "$TARGET_MODE" == "self-hosted" ]] && ! grep -Fq "Import Code" "$LOG_FILE" 2>/dev/null; then
+    WS_SCHEME="ws"
+    if [[ -n "${TLS_CERT_DIR:-}" ]] || [[ -n "${TLS_CERT_FILE:-}${RELAY_TLS_CERT_PEM:-}" && -n "${TLS_KEY_FILE:-}${RELAY_TLS_KEY_PEM:-}" ]]; then
+      WS_SCHEME="wss"
+    fi
+    WS_URL="${WS_SCHEME}://${PUBLIC_IP}:${PUBLIC_PORT}"
+    PUBKEY_OPT="${KUKU_RELAY_PUBKEY:-${SELF_HOSTED_PUBKEY_HEX:-}}"
+    IMPORT_CODE="$(build_import_code "$WS_URL" "$ACCESS_KEY" "$PUBKEY_OPT")"
+    echo "  WS URL          : ${WS_URL}"
+    echo "  Access Key      : ${ACCESS_KEY}"
+    echo "  Import Code     : ${IMPORT_CODE}"
+    echo "                    (Copy & paste directly into KuKu Remote -> Import Relay Code)"
+  fi
+  echo "  PID             : ${NEW_PID}"
+  echo "  Log File        : ${LOG_FILE}"
+  echo "  Stop Command    : kill ${NEW_PID}"
+  echo "  Uninstall       : curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/uninstall.sh | sudo bash"
+  echo
+else
+  exec "$BIN_PATH" "${CMD_ARGS[@]}"
+fi
+
+  local tmp_bin tmp_sha src_url next_url exp_sha act_sha source_pref=""
+  local -a src_candidates=("$gh_url")
+  local idx
+
+  source_pref="$(printf '%s' "${KUKU_RELAY_SOURCE:-github}" | tr '[:upper:]' '[:lower:]')"
+  if [[ "$source_pref" == "mirror" ]]; then
+    if [[ -z "$MIRROR_BASE" ]]; then
+      echo "ERROR: KUKU_RELAY_SOURCE=mirror requested but no administrator-supplied KUKU_RELAY_MIRROR is configured." >&2
+      exit 1
+    fi
+    mirror_url="${MIRROR_BASE}/kuku-relay-${plat}"
+    src_candidates=("$mirror_url" "$gh_url")
+  elif [[ -n "$MIRROR_BASE" && "$source_pref" == "auto" ]]; then
+    mirror_url="${MIRROR_BASE}/kuku-relay-${plat}"
+    src_candidates+=("$mirror_url")
+  elif [[ "$source_pref" != "github" && "$source_pref" != "auto" ]]; then
+    echo "ERROR: KUKU_RELAY_SOURCE must be github, auto, or mirror." >&2
+    exit 1
   fi
 
   tmp_bin="$(mktemp "${INSTALL_DIR}/.kuku-relay.XXXXXX")"
