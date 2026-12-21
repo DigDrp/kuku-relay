@@ -92,6 +92,21 @@ where
         return Err("--no-auto-update and --auto-update=true cannot be used together".into());
     }
 
+    // Private Edition is fail-closed: never honor an update enable switch.
+    if cfg!(feature = "private-edition") {
+        let env_requested_enable = get_env("RELAY_AUTO_UPDATE")
+            .as_deref()
+            .and_then(parse_bool_token)
+            == Some(true);
+        if cli_auto == Some(true) || env_requested_enable {
+            return Err("auto-update is disabled in the Private Edition build".into());
+        }
+        return Ok(AutoUpdateCliPolicy {
+            local_locked_off: true,
+            explicit_enable: false,
+        });
+    }
+
     let resolved = if cli_no || cli_auto == Some(false) {
         Some(false)
     } else if cli_auto == Some(true) {
@@ -151,6 +166,28 @@ where
         .is_some();
     if cli_has_key && cli_enroll_token.is_some() {
         return Err("--key and --enroll-token cannot be used together".into());
+    }
+
+    // A Private Edition binary is permanently pinned to customer-owned self-hosted mode.
+    // Reject enrollment tokens explicitly; ignore stale contributed credentials and state files.
+    if cfg!(feature = "private-edition") {
+        let env_enroll_token = get_env("KUKU_ENROLL_TOKEN")
+            .or_else(|| get_env("KUKU_ENROLLMENT_TOKEN"))
+            .filter(|value| !value.trim().is_empty());
+        if cli_enroll_token.is_some() || env_enroll_token.is_some() {
+            return Err(
+                "community enrollment is unavailable in the Private Edition build; remove --enroll-token / KUKU_ENROLL_TOKEN"
+                    .into(),
+            );
+        }
+        return Ok(StartupModePlan {
+            force_self_hosted: true,
+            force_fresh_enroll: false,
+            allow_env_contributed: false,
+            enroll_token_opt: None,
+            cloud_url: String::new(),
+            state_file_opt: None,
+        });
     }
 
     let env_mode = get_env("RELAY_MODE")
@@ -819,6 +856,55 @@ mod tests {
         items.iter().map(|s| (*s).to_owned()).collect()
     }
 
+    #[cfg(feature = "private-edition")]
+    #[test]
+    fn private_edition_ignores_contributed_state_and_rejects_enrollment() {
+        let mut env_map = HashMap::new();
+        env_map.insert("RELAY_STATE_FILE".to_owned(), "/tmp/stale-contributed.json".to_owned());
+        env_map.insert("OFFICIAL_NODE_SECRET".to_owned(), "stale-secret".to_owned());
+        env_map.insert("OFFICIAL_NODE_CERT_JSON".to_owned(), "{}".to_owned());
+
+        let plan = resolve_startup_mode(
+            &vec_args(&["kuku-relay"]),
+            |key| env_map.get(key).cloned(),
+            Path::new("/tmp/stale-contributed.json"),
+        )
+        .unwrap();
+        assert!(plan.force_self_hosted);
+        assert!(!plan.allow_env_contributed);
+        assert!(plan.enroll_token_opt.is_none());
+        assert!(plan.state_file_opt.is_none());
+        assert!(plan.cloud_url.is_empty());
+
+        assert!(resolve_startup_mode(
+            &vec_args(&["kuku-relay", "--enroll-token", "enroll_tok_123456"]),
+            |_| None,
+            Path::new("/tmp/contributed.json"),
+        ).is_err());
+
+        env_map.insert("KUKU_ENROLL_TOKEN".to_owned(), "enroll_tok_123456".to_owned());
+        assert!(resolve_startup_mode(
+            &vec_args(&["kuku-relay"]),
+            |key| env_map.get(key).cloned(),
+            Path::new("/tmp/contributed.json"),
+        ).is_err());
+    }
+
+    #[cfg(feature = "private-edition")]
+    #[test]
+    fn private_edition_locks_updates_off_and_rejects_enable() {
+        let locked = resolve_auto_update_policy(&vec_args(&["kuku-relay"]), |_| None).unwrap();
+        assert!(locked.local_locked_off);
+        assert!(!locked.explicit_enable);
+
+        assert!(resolve_auto_update_policy(&vec_args(&["kuku-relay", "--auto-update"]), |_| None).is_err());
+        assert!(resolve_auto_update_policy(
+            &vec_args(&["kuku-relay"]),
+            |key| (key == "RELAY_AUTO_UPDATE").then(|| "true".to_owned()),
+        ).is_err());
+    }
+
+    #[cfg(not(feature = "private-edition"))]
     #[test]
     fn self_hosted_flag_and_relay_mode_ignore_contributed_state_and_env() {
         let mut env_map = HashMap::new();
@@ -904,6 +990,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(feature = "private-edition"))]
     #[test]
     fn legacy_env_aliases_kuku_enrollment_token_and_cloud_base_url_work() {
         let mut env_map = HashMap::new();
@@ -934,6 +1021,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(feature = "private-edition"))]
     #[test]
     fn auto_update_cli_and_env_sovereignty_flags_parse_cleanly() {
         // Default: neither locked off nor forced on (defers to mode default: false in self-hosted, true in contributed)
