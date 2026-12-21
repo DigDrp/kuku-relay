@@ -160,6 +160,10 @@ fn resolve_startup_mode<F>(
 where
     F: Fn(&str) -> Option<String>,
 {
+    // The default private build does not consume the contributed-mode state path.
+    #[cfg(feature = "private-edition")]
+    let _ = default_state_path;
+
     let cli_self_hosted = has_flag(args, "--self-hosted");
     let cli_enroll_token = cli_flag(args, "--enroll-token").map(str::to_owned);
     if cli_self_hosted && cli_enroll_token.is_some() {
