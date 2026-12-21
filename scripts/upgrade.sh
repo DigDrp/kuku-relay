@@ -26,7 +26,7 @@ while [[ $# -gt 0 ]]; do
 Usage: upgrade.sh [OPTIONS]
 
 Manually checks and upgrades kuku-relay from GitHub Releases (falling back to
-https://downloads.kukuvm.com/kuku-relay if GitHub is unreachable) while preserving
+when GitHub is unreachable; an optional administrator-supplied mirror can be configured) while preserving
 your existing Self-Hosted (/etc/kuku-relay/*.env) and Contributed (/var/lib/kuku-relay/*)
 configuration and credentials.
 
