@@ -362,16 +362,14 @@ COPY --chown=kuku:kuku kuku-relay /opt/kuku-relay/bin/kuku-relay
 RUN chmod 0755 /opt/kuku-relay/bin/kuku-relay \
     && ln -sfn /opt/kuku-relay/bin/kuku-relay /usr/local/bin/kuku-relay
 USER kuku
+# Private Edition runtime: self-hosted only; supply Access Key at runtime.
 ENV RELAY_HOST=0.0.0.0 \
     RELAY_PORT=17690 \
     RELAY_PUBLIC_IP= \
-    RELAY_MODE= \
-    RELAY_AUTO_UPDATE= \
+    RELAY_MODE=self-hosted \
+    RELAY_AUTO_UPDATE=false \
     KUKU_RELAY_KEY= \
     KUKU_RELAY_PUBKEY= \
-    KUKU_ENROLL_TOKEN= \
-    KUKU_CLOUD_URL= \
-    RELAY_STATE_FILE= \
     RELAY_TLS_CERT_DIR= \
     RELAY_TLS_CERT= \
     RELAY_TLS_KEY=
