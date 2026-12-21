@@ -447,35 +447,14 @@ DOCKER_ARGS=(
   -e RELAY_PUBLIC_IP="$PUBLIC_IP"
 )
 
-if [[ "$TARGET_MODE" == "contributed" ]]; then
-  validate_cloud_url "$CLOUD_URL"
-  if [[ -n "$REQ_ENROLL_TOKEN" ]]; then
-    validate_enroll_token "$REQ_ENROLL_TOKEN"
-    # Clear stale credentials in volume when explicitly enrolling with a new single-use token
-    if docker volume inspect "$STATE_VOLUME" >/dev/null 2>&1; then
-      docker run --rm -v "${STATE_VOLUME}:/data" --entrypoint rm "$IMAGE_NAME" -f /data/contributed-state.json >/dev/null 2>&1 || true
-    fi
-    DOCKER_ARGS+=(-e KUKU_ENROLL_TOKEN="$REQ_ENROLL_TOKEN")
-  fi
-  DOCKER_ARGS+=(
-    -v "${STATE_VOLUME}:/data"
-    -e RELAY_MODE=contributed
-    -e KUKU_CLOUD_URL="$CLOUD_URL"
-    -e RELAY_STATE_FILE=/data/contributed-state.json
-  )
-  if [[ "$CLI_NO_AUTO_UPDATE" -eq 1 || "${RELAY_AUTO_UPDATE:-}" == "false" || "${RELAY_AUTO_UPDATE:-}" == "0" ]]; then
-    DOCKER_ARGS+=(-e RELAY_AUTO_UPDATE=false)
-  fi
-else
-  ACCESS_KEY="${CLI_KEY:-${KUKU_RELAY_KEY:-${SELF_HOSTED_ACCESS_KEY:-$(generate_key)}}}"
-  validate_access_key "$ACCESS_KEY"
-  # Preserve any pre-existing contributed-state volume for rollback/audit; the Private
-  # Edition daemon ignores it and never mounts it into the active container.
-  DOCKER_ARGS+=(
-    -e RELAY_MODE=self-hosted
-    -e KUKU_RELAY_KEY="$ACCESS_KEY"
-  )
-fi
+ACCESS_KEY="${CLI_KEY:-${KUKU_RELAY_KEY:-${SELF_HOSTED_ACCESS_KEY:-$(generate_key)}}}"
+validate_access_key "$ACCESS_KEY"
+# The private container never mounts or consumes the legacy contributed-state volume.
+DOCKER_ARGS+=(
+  -e RELAY_MODE=self-hosted
+  -e RELAY_AUTO_UPDATE=false
+  -e KUKU_RELAY_KEY="$ACCESS_KEY"
+)
 
 HOST_TLS_CERT_DIR="${CLI_TLS_CERT_DIR:-${RELAY_TLS_CERT_DIR:-}}"
 if [[ -n "$HOST_TLS_CERT_DIR" ]]; then
