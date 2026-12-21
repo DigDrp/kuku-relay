@@ -3,6 +3,10 @@ name = "kuku-relay"
 version = "0.1.9"
 edition = "2024"
 license = "MIT"
+
+[features]
+default = ["private-edition"]
+private-edition = []
 authors = ["Mxucc <128977511+Mxucc@users.noreply.github.com>"]
 repository = "https://github.com/kukuvm/kuku-relay"
 homepage = "https://remote.kukuvm.com"
