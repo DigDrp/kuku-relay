@@ -18,7 +18,7 @@
   <img src="./assets/relay-topology.svg" alt="KuKu Relay 零知识双通道架构图" width="860" />
 </p>
 
-> **Private Edition 分支说明：** 当前 `private-edition` 分支仅支持私有自建模式。默认 Cargo 构建会强制使用 Private Self-Hosted Mode、拒绝社区注册、忽略旧社区节点状态，并关闭自动更新。本分支不使用 KuKu Cloud、官方账号服务或官方中继回退。请阅读[私有版构建与部署说明](./docs/PRIVATE-EDITION.md)，不要使用上游 `kukuvm/kuku-relay` 安装脚本或镜像。
+> **Private Edition 分支说明：** 当前 `private-edition` 分支仅支持私有自建模式。默认 Cargo 构建会强制使用 Private Self-Hosted Mode、拒绝社区注册、忽略旧社区节点状态，并关闭自动更新。本分支不使用 KuKu Cloud、官方账号服务或官方中继回退。请阅读[私有版构建与部署说明](./docs/PRIVATE-EDITION.md) 和 [中文部署说明](./docs/PRIVATE-EDITION.zh-CN.md)，不要使用上游 `kukuvm/kuku-relay` 安装脚本或镜像。
 
 ---
 
