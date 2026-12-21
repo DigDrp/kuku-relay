@@ -1,7 +1,7 @@
 # KuKu Relay 自部署节点 (`kuku-relay`)
 
 [![CI & Release](https://github.com/DigDrp/kuku-relay/actions/workflows/ci-release.yml/badge.svg)](https://github.com/DigDrp/kuku-relay/actions/workflows/ci-release.yml)
-[![GitHub Release](https://img.shields.io/github/v/release/kukuvm/kuku-relay)](https://github.com/DigDrp/kuku-relay/releases/latest)
+[![GitHub Release](https://img.shields.io/github/v/release/DigDrp/kuku-relay)](https://github.com/DigDrp/kuku-relay/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
 [English](./README.md) | **简体中文**
