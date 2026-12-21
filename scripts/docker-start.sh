@@ -393,7 +393,7 @@ if [[ "$USE_PULL" -eq 1 ]] || [[ ! -f "${REPO_ROOT}/Dockerfile" ]]; then
   if ! PULL_ERR="$(docker pull "$IMAGE_NAME" 2>&1)"; then
     echo "$PULL_ERR" >&2
     if printf '%s' "$PULL_ERR" | grep -qiE 'unauthorized|denied'; then
-      echo "WARN: GHCR pull returned unauthorized (ghcr.io/kukuvm/kuku-relay may be private or local Docker has stale ghcr.io credentials; try 'docker logout ghcr.io')." >&2
+      echo "WARN: GHCR pull returned unauthorized (ghcr.io/digdrp/kuku-relay may be private or local Docker has stale ghcr.io credentials; try 'docker logout ghcr.io')." >&2
     else
       echo "WARN: Failed to pull ${IMAGE_NAME}." >&2
     fi
