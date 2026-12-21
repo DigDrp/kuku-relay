@@ -412,33 +412,12 @@ else
   docker build -t "$IMAGE_NAME" "$REPO_ROOT"
 fi
 
-ENV_RELAY_MODE="$(printf '%s' "${RELAY_MODE:-}" | tr '[:upper:]' '[:lower:]')"
-FORCE_SELF_HOSTED="$CLI_SELF_HOSTED"
-if [[ -z "$CLI_ENROLL_TOKEN" && ( "$ENV_RELAY_MODE" == "self-hosted" || "$ENV_RELAY_MODE" == "self_hosted" ) ]]; then
-  FORCE_SELF_HOSTED=1
-fi
-
+# This launcher is private-only. Never inspect or re-use contributed-mode
+# state from a previous container; retain the old volume untouched for rollback.
+FORCE_SELF_HOSTED=1
 REQ_ENROLL_TOKEN=""
-if [[ "$FORCE_SELF_HOSTED" -eq 0 ]]; then
-  REQ_ENROLL_TOKEN="${CLI_ENROLL_TOKEN:-${KUKU_ENROLL_TOKEN:-${KUKU_ENROLLMENT_TOKEN:-}}}"
-fi
-
-# Detect whether an existing container was running in Contributed Mode when doing --upgrade without explicit flags
 EXISTING_CONTRIB=0
-if [[ "$FORCE_SELF_HOSTED" -eq 0 && -z "$REQ_ENROLL_TOKEN" && -z "$CLI_KEY" && -z "${KUKU_RELAY_KEY:-}" && -z "${SELF_HOSTED_ACCESS_KEY:-}" ]]; then
-  if docker volume inspect "$STATE_VOLUME" >/dev/null 2>&1; then
-    if docker run --rm -v "${STATE_VOLUME}:/data:ro" --entrypoint test "$IMAGE_NAME" -f /data/contributed-state.json >/dev/null 2>&1; then
-      EXISTING_CONTRIB=1
-    fi
-  fi
-fi
-
 TARGET_MODE="self-hosted"
-if [[ "$FORCE_SELF_HOSTED" -eq 1 ]]; then
-  TARGET_MODE="self-hosted"
-elif [[ -n "$REQ_ENROLL_TOKEN" || "$EXISTING_CONTRIB" -eq 1 ]]; then
-  TARGET_MODE="contributed"
-fi
 
 PORT="${CLI_PORT:-${RELAY_PORT:-$(pick_random_high_port)}}"
 validate_port "$PORT" "listen port"
