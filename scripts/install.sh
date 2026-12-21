@@ -724,43 +724,14 @@ if [[ "$SYSTEMD_MODE" -eq 1 ]]; then
   fi
 fi
 
-ENV_RELAY_MODE="$(printf '%s' "${RELAY_MODE:-}" | tr '[:upper:]' '[:lower:]')"
-FORCE_SELF_HOSTED="$CLI_SELF_HOSTED"
-if [[ -z "$CLI_ENROLL_TOKEN" && ( "$ENV_RELAY_MODE" == "self-hosted" || "$ENV_RELAY_MODE" == "self_hosted" ) ]]; then
-  FORCE_SELF_HOSTED=1
-fi
-
+# Private Edition is pinned to self-hosted mode. Ignore all stale mode, token,
+# state-file and update settings left by an older contributed-mode installation.
+FORCE_SELF_HOSTED=1
 REQ_ENROLL_TOKEN=""
-if [[ "$FORCE_SELF_HOSTED" -eq 0 ]]; then
-  REQ_ENROLL_TOKEN="${CLI_ENROLL_TOKEN:-${KUKU_ENROLL_TOKEN:-${KUKU_ENROLLMENT_TOKEN:-}}}"
-fi
-
 TARGET_MODE="self-hosted"
 ENROLL_TOKEN=""
-if [[ "$FORCE_SELF_HOSTED" -eq 1 ]]; then
-  TARGET_MODE="self-hosted"
-elif [[ -n "$REQ_ENROLL_TOKEN" ]]; then
-  TARGET_MODE="contributed"
-  ENROLL_TOKEN="$REQ_ENROLL_TOKEN"
-elif [[ -n "$CLI_KEY" ]]; then
-  TARGET_MODE="self-hosted"
-elif [[ "$SYSTEMD_MODE" -eq 1 ]] && { [[ -f "/var/lib/kuku-relay/contributed-state.json" ]] || [[ "$SAVED_MODE" == "contributed" ]] || [[ -n "$SAVED_ENROLL_TOKEN" ]]; }; then
-  TARGET_MODE="contributed"
-  ENROLL_TOKEN="$SAVED_ENROLL_TOKEN"
-fi
-
-ENV_AUTO_UPDATE="$(printf '%s' "${RELAY_AUTO_UPDATE:-}" | tr '[:upper:]' '[:lower:]')"
-SAVED_AUTO_UPDATE_LC="$(printf '%s' "${SAVED_AUTO_UPDATE:-}" | tr '[:upper:]' '[:lower:]')"
-NO_AUTO_UPDATE=0
-if [[ "$CLI_NO_AUTO_UPDATE" -eq 1 ]]; then
-  NO_AUTO_UPDATE=1
-elif [[ "$CLI_AUTO_UPDATE_EXPLICIT" -eq 1 ]]; then
-  NO_AUTO_UPDATE=0
-elif [[ "$ENV_AUTO_UPDATE" == "false" || "$ENV_AUTO_UPDATE" == "0" || "$ENV_AUTO_UPDATE" == "no" || "$ENV_AUTO_UPDATE" == "off" ]]; then
-  NO_AUTO_UPDATE=1
-elif [[ "$TARGET_MODE" == "contributed" && -z "$REQ_ENROLL_TOKEN" && ( "$SAVED_AUTO_UPDATE_LC" == "false" || "$SAVED_AUTO_UPDATE_LC" == "0" || "$SAVED_AUTO_UPDATE_LC" == "no" || "$SAVED_AUTO_UPDATE_LC" == "off" ) ]]; then
-  NO_AUTO_UPDATE=1
-fi
+NO_AUTO_UPDATE=1
+CLOUD_URL=""
 
 PORT="${CLI_PORT:-${RELAY_PORT:-${SAVED_PORT:-$(pick_random_high_port)}}}"
 validate_port "$PORT" "listen port"
@@ -903,7 +874,7 @@ if [[ "$SYSTEMD_MODE" -eq 1 ]]; then
       mv -f /var/lib/kuku-relay/contributed-state.json "$BACKUP_STATE"
       chmod 0600 "$BACKUP_STATE"
       chown kuku-relay:kuku-relay "$BACKUP_STATE"
-      echo "Backed up previous contributed credentials to ${BACKUP_STATE} (clean switch to Self-Hosted Mode)."
+      echo "Archived stale contributed credentials locally at ${BACKUP_STATE}; Private Edition will not read them."
     fi
     if [[ -f "/etc/kuku-relay/relay.env" ]]; then
       mv -f /etc/kuku-relay/relay.env "/etc/kuku-relay/relay.env.bak.${TS}"
