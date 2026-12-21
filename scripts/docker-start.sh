@@ -12,7 +12,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || pwd)
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." 2>/dev/null && pwd || pwd)"
 
 USE_PULL=0
-LOCAL_ONLY=0
+LOCAL_ONLY=1
 UNINSTALL_MODE=0
 KEEP_DATA=0
 PURGE_IMAGE=0
@@ -114,6 +114,10 @@ fi
 
 if [[ -n "$CLI_ENROLL_TOKEN" || -n "${KUKU_ENROLL_TOKEN:-}" || -n "${KUKU_ENROLLMENT_TOKEN:-}" ]]; then
   echo "ERROR: Community enrollment is not supported by this Private Edition launcher." >&2
+  exit 1
+fi
+if [[ -n "$CLI_CLOUD_URL" ]]; then
+  echo "ERROR: --cloud-url is not supported by this Private Edition launcher." >&2
   exit 1
 fi
 CLI_SELF_HOSTED=1
@@ -445,8 +449,7 @@ validate_port "$PUBLIC_PORT" "public port"
 PUBLIC_IP="${CLI_PUBLIC_IP:-${RELAY_PUBLIC_IP:-$(detect_default_ip)}}"
 validate_public_ip "$PUBLIC_IP"
 
-CLOUD_URL="${CLI_CLOUD_URL:-${KUKU_CLOUD_URL:-${KUKU_CLOUD_BASE_URL:-https://control-remote.kukuvm.com}}}"
-CLOUD_URL="${CLOUD_URL%/}"
+CLOUD_URL=""
 
 if docker ps -a --format '{{.Names}}' | grep -Fxq "$CONTAINER_NAME"; then
   echo "Replacing existing container ${CONTAINER_NAME}..."
