@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[cfg(not(feature = "private-edition"))]
+compile_error!("This fork is the KuKu Relay Private Edition; enable the default private-edition Cargo feature.");
+
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
