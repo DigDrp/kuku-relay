@@ -1300,7 +1300,7 @@ validate_port "$PUBLIC_PORT" "public port"
 PUBLIC_IP="${CLI_PUBLIC_IP:-${RELAY_PUBLIC_IP:-${SAVED_PUBLIC_IP:-$(detect_default_ip)}}}"
 validate_public_ip "$PUBLIC_IP"
 
-CLOUD_URL="${CLI_CLOUD_URL:-${KUKU_CLOUD_URL:-${KUKU_CLOUD_BASE_URL:-${SAVED_CLOUD_URL:-https://control-remote.kukuvm.com}}}}"
+CLOUD_URL="${CLI_CLOUD_URL:-${KUKU_CLOUD_URL:-${KUKU_CLOUD_BASE_URL:-${SAVED_CLOUD_URL:-}}}}"
 CLOUD_URL="${CLOUD_URL%/}"
 
 TLS_CERT_DIR="${CLI_TLS_CERT_DIR:-${RELAY_TLS_CERT_DIR:-${SAVED_TLS_CERT_DIR:-}}}"
@@ -1531,7 +1531,7 @@ EOF
     echo "  Access Key      : ${ACCESS_KEY}"
     echo "  Import Code     : ${IMPORT_CODE}"
     echo "                    (Copy & paste directly into KuKu Remote -> Import Relay Code)"
-    echo "  Uninstall       : curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/uninstall.sh | sudo bash"
+    echo "  Uninstall       : curl -fsSL https://raw.githubusercontent.com/DigDrp/kuku-relay/private-edition/scripts/uninstall.sh | sudo bash"
     echo "========================================================================"
     echo
   fi
@@ -1606,7 +1606,7 @@ if [[ "$DAEMON_MODE" -eq 1 ]]; then
   echo "  PID             : ${NEW_PID}"
   echo "  Log File        : ${LOG_FILE}"
   echo "  Stop Command    : kill ${NEW_PID}"
-  echo "  Uninstall       : curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/uninstall.sh | sudo bash"
+  echo "  Uninstall       : curl -fsSL https://raw.githubusercontent.com/DigDrp/kuku-relay/private-edition/scripts/uninstall.sh | sudo bash"
   echo
 else
   exec "$BIN_PATH" "${CMD_ARGS[@]}"
