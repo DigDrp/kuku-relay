@@ -24,6 +24,13 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - run: bash -n scripts/*.sh
+      - name: Guard against third-party public-IP discovery
+        shell: bash
+        run: |
+          if grep -R -nE 'api\\.ipify\\.org|ifconfig\\.me' scripts; then
+            echo "Private Edition installer must not query third-party public-IP services." >&2
+            exit 1
+          fi
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --locked
 
