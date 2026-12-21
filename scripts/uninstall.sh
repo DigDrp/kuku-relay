@@ -43,7 +43,7 @@ Options:
   --keep-user                 Preserve the kuku-relay system user and group
   --no-docker                 Skip Docker container, volume, and image cleanup
   --docker-only               Only clean up Docker container, volume, and images (skip host files)
-  --purge, --purge-image      Also remove local Docker images (ghcr.io/kukuvm/kuku-relay:latest, kuku-relay:latest)
+  --purge, --purge-image      Also remove local Docker images (ghcr.io/digdrp/kuku-relay:latest, kuku-relay:latest)
   --container <NAME>          Docker container name (default: kuku-relay)
   --volume <NAME>             Docker state volume name (default: kuku-relay-state)
   --dry-run                   Print planned actions without modifying anything
@@ -323,7 +323,7 @@ if [[ "$NO_DOCKER" -eq 0 ]]; then
     fi
 
     if [[ "$PURGE_IMAGES" -eq 1 ]]; then
-      for img in "ghcr.io/kukuvm/kuku-relay:latest" "kuku-relay:latest"; do
+      for img in "ghcr.io/digdrp/kuku-relay:latest" "kuku-relay:latest"; do
         if docker image inspect "$img" >/dev/null 2>&1; then
           if [[ "$DRY_RUN" -eq 1 ]]; then
             record_action "Would remove Docker image ${img}"
