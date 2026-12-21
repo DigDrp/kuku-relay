@@ -7,8 +7,8 @@ set -euo pipefail
 # verification, migrates legacy /usr/local/bin/kuku-relay installs to /opt/kuku-relay/bin/kuku-relay
 # (+ /usr/local/bin/kuku-relay symlink & systemd ReadWritePaths), and preserves configurations.
 
-REPO_SLUG="${KUKU_RELAY_REPO:-kukuvm/kuku-relay}"
-MIRROR_BASE="${KUKU_RELAY_MIRROR:-https://downloads.kukuvm.com/kuku-relay}"
+REPO_SLUG="${KUKU_RELAY_REPO:-DigDrp/kuku-relay}"
+MIRROR_BASE="${KUKU_RELAY_MIRROR:-}"
 MIRROR_BASE="${MIRROR_BASE%/}"
 TARGET_VERSION="latest"
 CHECK_ONLY=0
