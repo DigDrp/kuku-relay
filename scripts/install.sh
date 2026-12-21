@@ -14,7 +14,7 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." 2>/dev/null && pwd || pwd)"
 
 DAEMON_MODE=0
 SYSTEMD_MODE=0
-LOCAL_ONLY=0
+LOCAL_ONLY=1
 BUILD_FROM_SOURCE=0
 UNINSTALL_MODE=0
 UNINSTALL_ARGS=()
@@ -366,6 +366,10 @@ fi
 
 if [[ -n "$CLI_ENROLL_TOKEN" || -n "${KUKU_ENROLL_TOKEN:-}" || -n "${KUKU_ENROLLMENT_TOKEN:-}" ]]; then
   echo "ERROR: Community enrollment is not supported by this Private Edition installer." >&2
+  exit 1
+fi
+if [[ -n "$CLI_CLOUD_URL" ]]; then
+  echo "ERROR: --cloud-url is not supported by this Private Edition installer." >&2
   exit 1
 fi
 if [[ "$CLI_AUTO_UPDATE_EXPLICIT" -eq 1 && "$CLI_NO_AUTO_UPDATE" -eq 0 ]]; then
@@ -767,8 +771,7 @@ validate_port "$PUBLIC_PORT" "public port"
 PUBLIC_IP="${CLI_PUBLIC_IP:-${RELAY_PUBLIC_IP:-${SAVED_PUBLIC_IP:-$(detect_default_ip)}}}"
 validate_public_ip "$PUBLIC_IP"
 
-CLOUD_URL="${CLI_CLOUD_URL:-${KUKU_CLOUD_URL:-${KUKU_CLOUD_BASE_URL:-${SAVED_CLOUD_URL:-https://control-remote.kukuvm.com}}}}"
-CLOUD_URL="${CLOUD_URL%/}"
+CLOUD_URL=""
 
 TLS_CERT_DIR="${CLI_TLS_CERT_DIR:-${RELAY_TLS_CERT_DIR:-${SAVED_TLS_CERT_DIR:-}}}"
 TLS_CERT_FILE="${CLI_TLS_CERT:-${RELAY_TLS_CERT:-${SAVED_TLS_CERT:-}}}"
@@ -1073,7 +1076,7 @@ if [[ "$DAEMON_MODE" -eq 1 ]]; then
   echo "  PID             : ${NEW_PID}"
   echo "  Log File        : ${LOG_FILE}"
   echo "  Stop Command    : kill ${NEW_PID}"
-  echo "  Uninstall       : curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/uninstall.sh | sudo bash"
+  echo "  Uninstall       : curl -fsSL https://raw.githubusercontent.com/DigDrp/kuku-relay/private-edition/scripts/uninstall.sh | sudo bash"
   echo
 else
   exec "$BIN_PATH" "${CMD_ARGS[@]}"
