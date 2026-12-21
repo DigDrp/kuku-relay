@@ -151,18 +151,14 @@ jobs:
           RUN chmod 0755 /opt/kuku-relay/bin/kuku-relay \
               && ln -sfn /opt/kuku-relay/bin/kuku-relay /usr/local/bin/kuku-relay
           USER kuku
-          # Private Self-Hosted Mode: set KUKU_RELAY_KEY (or RELAY_MODE=self-hosted)
-          # Community Contributed Mode: mount -v kuku-relay-state:/data and set KUKU_ENROLL_TOKEN, KUKU_CLOUD_URL, RELAY_STATE_FILE=/data/contributed-state.json
+          # Private Edition: self-hosted only; provide a strong KUKU_RELAY_KEY at runtime.
           ENV RELAY_HOST=0.0.0.0 \
               RELAY_PORT=17690 \
               RELAY_PUBLIC_IP= \
-              RELAY_MODE= \
-              RELAY_AUTO_UPDATE= \
+              RELAY_MODE=self-hosted \
+              RELAY_AUTO_UPDATE=false \
               KUKU_RELAY_KEY= \
               KUKU_RELAY_PUBKEY= \
-              KUKU_ENROLL_TOKEN= \
-              KUKU_CLOUD_URL= \
-              RELAY_STATE_FILE= \
               RELAY_TLS_CERT_DIR= \
               RELAY_TLS_CERT= \
               RELAY_TLS_KEY=
@@ -183,13 +179,13 @@ jobs:
       - uses: docker/metadata-action@v5
         id: meta
         with:
-          images: ghcr.io/kukuvm/kuku-relay
+          images: ghcr.io/digdrp/kuku-relay
           flavor: |
             latest=false
           tags: |
             type=ref,event=tag
           labels: |
-            org.opencontainers.image.source=https://github.com/kukuvm/kuku-relay
+            org.opencontainers.image.source=https://github.com/digdrp/kuku-relay
       - uses: docker/build-push-action@v6
         with:
           context: docker-ctx
@@ -197,7 +193,7 @@ jobs:
           platforms: linux/amd64,linux/arm64
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-      - name: Promote & verify ghcr.io/kukuvm/kuku-relay:latest
+      - name: Promote & verify ghcr.io/digdrp/kuku-relay:latest
         id: promote-latest
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -254,14 +250,14 @@ jobs:
 
           basic = base64.b64encode(f"{gh_actor}:{gh_token}".encode()).decode()
           tok_req = urllib.request.Request(
-              "https://ghcr.io/token?service=ghcr.io&scope=repository:kukuvm/kuku-relay:pull,push",
+              "https://ghcr.io/token?service=ghcr.io&scope=repository:digdrp/kuku-relay:pull,push",
               headers={"Authorization": f"Basic {basic}"},
           )
           with urllib.request.urlopen(tok_req, timeout=30) as resp:
               bearer = json.loads(resp.read().decode())["token"]
 
           get_req = urllib.request.Request(
-              f"https://ghcr.io/v2/kukuvm/kuku-relay/manifests/{target_tag}",
+              f"https://ghcr.io/v2/digdrp/kuku-relay/manifests/{target_tag}",
               headers={"Authorization": f"Bearer {bearer}", "Accept": accept},
           )
           with urllib.request.urlopen(get_req, timeout=30) as resp:
@@ -283,7 +279,7 @@ jobs:
                   raise SystemExit(f"Manifest {target_tag} ({target_digest}) missing required platform {req_plat}; found {sorted(plats)}")
 
           put_req = urllib.request.Request(
-              "https://ghcr.io/v2/kukuvm/kuku-relay/manifests/latest",
+              "https://ghcr.io/v2/digdrp/kuku-relay/manifests/latest",
               data=raw_manifest,
               headers={
                   "Authorization": f"Bearer {bearer}",
@@ -295,7 +291,7 @@ jobs:
               _ = resp.read()
 
           head_req = urllib.request.Request(
-              "https://ghcr.io/v2/kukuvm/kuku-relay/manifests/latest",
+              "https://ghcr.io/v2/digdrp/kuku-relay/manifests/latest",
               headers={"Authorization": f"Bearer {bearer}", "Accept": accept},
               method="HEAD",
           )
@@ -306,26 +302,26 @@ jobs:
               raise SystemExit(f"GHCR :latest digest mismatch: got {latest_digest!r}, expected {target_digest!r}")
 
           print(
-              f"Promoted ghcr.io/kukuvm/kuku-relay:latest -> {target_tag} ({target_digest}) platforms={sorted(plats)}",
+              f"Promoted ghcr.io/digdrp/kuku-relay:latest -> {target_tag} ({target_digest}) platforms={sorted(plats)}",
               file=sys.stderr,
           )
           print("1")
           PY
           )"
           if [ "$promoted" = "1" ]; then
-            got_ver="$(docker run --rm --pull=always ghcr.io/kukuvm/kuku-relay:latest --version | tr -d '\r' | xargs)"
+            got_ver="$(docker run --rm --pull=always ghcr.io/digdrp/kuku-relay:latest --version | tr -d '\r' | xargs)"
             expected_ver="kuku-relay ${TARGET_TAG#v}"
             if [ "$got_ver" != "$expected_ver" ]; then
-              echo "ERROR: ghcr.io/kukuvm/kuku-relay:latest --version returned '${got_ver}' (expected '${expected_ver}')" >&2
+              echo "ERROR: ghcr.io/digdrp/kuku-relay:latest --version returned '${got_ver}' (expected '${expected_ver}')" >&2
               exit 1
             fi
-            echo "[OK] Verified ghcr.io/kukuvm/kuku-relay:latest -> ${TARGET_TAG} (${got_ver})"
+            echo "[OK] Verified ghcr.io/digdrp/kuku-relay:latest -> ${TARGET_TAG} (${got_ver})"
           fi
       - name: Verify anonymous GHCR pull visibility
         run: |
-          code="$(curl -sS -o /dev/null -w "%{http_code}" "https://ghcr.io/token?service=ghcr.io&scope=repository:kukuvm/kuku-relay:pull" || echo "000")"
+          code="$(curl -sS -o /dev/null -w "%{http_code}" "https://ghcr.io/token?service=ghcr.io&scope=repository:digdrp/kuku-relay:pull" || echo "000")"
           if [ "$code" != "200" ]; then
-            echo "::warning::Anonymous GHCR pull token returned HTTP ${code}. Ensure package visibility is set to Public at https://github.com/orgs/kukuvm/packages/container/kuku-relay/settings"
+            echo "::warning::Anonymous GHCR pull token returned HTTP ${code}. Ensure package visibility is set to Public at https://github.com/users/DigDrp/packages/container/kuku-relay/settings"
           fi
 
   retag-latest:
@@ -357,7 +353,7 @@ jobs:
           target_tag = os.environ.get("INPUT_TAG", "").strip()
           if not target_tag:
               rel_req = urllib.request.Request(
-                  "https://api.github.com/repos/kukuvm/kuku-relay/releases/latest",
+                  "https://api.github.com/repos/digdrp/kuku-relay/releases/latest",
                   headers={
                       "Authorization": f"Bearer {gh_token}",
                       "Accept": "application/vnd.github+json",
@@ -377,7 +373,7 @@ jobs:
           ])
           basic = base64.b64encode(f"{gh_actor}:{gh_token}".encode()).decode()
           tok_req = urllib.request.Request(
-              "https://ghcr.io/token?service=ghcr.io&scope=repository:kukuvm/kuku-relay:pull",
+              "https://ghcr.io/token?service=ghcr.io&scope=repository:digdrp/kuku-relay:pull",
               headers={"Authorization": f"Basic {basic}"},
           )
           with urllib.request.urlopen(tok_req, timeout=30) as resp:
@@ -385,7 +381,7 @@ jobs:
 
           needs_build = True
           req = urllib.request.Request(
-              f"https://ghcr.io/v2/kukuvm/kuku-relay/manifests/{target_tag}",
+              f"https://ghcr.io/v2/digdrp/kuku-relay/manifests/{target_tag}",
               headers={"Authorization": f"Bearer {bearer}", "Accept": accept},
           )
           try:
@@ -448,13 +444,10 @@ jobs:
           ENV RELAY_HOST=0.0.0.0 \
               RELAY_PORT=17690 \
               RELAY_PUBLIC_IP= \
-              RELAY_MODE= \
-              RELAY_AUTO_UPDATE= \
+              RELAY_MODE=self-hosted \
+              RELAY_AUTO_UPDATE=false \
               KUKU_RELAY_KEY= \
               KUKU_RELAY_PUBKEY= \
-              KUKU_ENROLL_TOKEN= \
-              KUKU_CLOUD_URL= \
-              RELAY_STATE_FILE= \
               RELAY_TLS_CERT_DIR= \
               RELAY_TLS_CERT= \
               RELAY_TLS_KEY=
@@ -474,9 +467,9 @@ jobs:
           context: docker-ctx
           push: true
           platforms: linux/amd64,linux/arm64
-          tags: ghcr.io/kukuvm/kuku-relay:${{ steps.check-manifest.outputs.target_tag }}
-          labels: org.opencontainers.image.source=https://github.com/kukuvm/kuku-relay
-      - name: Inspect, retag & verify ghcr.io/kukuvm/kuku-relay:latest
+          tags: ghcr.io/digdrp/kuku-relay:${{ steps.check-manifest.outputs.target_tag }}
+          labels: org.opencontainers.image.source=https://github.com/digdrp/kuku-relay
+      - name: Inspect, retag & verify ghcr.io/digdrp/kuku-relay:latest
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_ACTOR: ${{ github.actor }}
@@ -491,7 +484,7 @@ jobs:
           target_tag = os.environ.get("INPUT_TAG", "").strip()
           if not target_tag:
               rel_req = urllib.request.Request(
-                  "https://api.github.com/repos/kukuvm/kuku-relay/releases/latest",
+                  "https://api.github.com/repos/digdrp/kuku-relay/releases/latest",
                   headers={
                       "Authorization": f"Bearer {gh_token}",
                       "Accept": "application/vnd.github+json",
@@ -511,7 +504,7 @@ jobs:
           ])
           basic = base64.b64encode(f"{gh_actor}:{gh_token}".encode()).decode()
           tok_req = urllib.request.Request(
-              "https://ghcr.io/token?service=ghcr.io&scope=repository:kukuvm/kuku-relay:pull,push",
+              "https://ghcr.io/token?service=ghcr.io&scope=repository:digdrp/kuku-relay:pull,push",
               headers={"Authorization": f"Basic {basic}"},
           )
           with urllib.request.urlopen(tok_req, timeout=30) as resp:
@@ -519,7 +512,7 @@ jobs:
 
           def inspect_tag(tag):
               req = urllib.request.Request(
-                  f"https://ghcr.io/v2/kukuvm/kuku-relay/manifests/{tag}",
+                  f"https://ghcr.io/v2/digdrp/kuku-relay/manifests/{tag}",
                   headers={"Authorization": f"Bearer {bearer}", "Accept": accept},
               )
               try:
@@ -538,16 +531,16 @@ jobs:
                   return None, f"HTTP {e.code}", b"", []
 
           before_ct, before_dig, _, before_plats = inspect_tag("latest")
-          print(f"[BEFORE] ghcr.io/kukuvm/kuku-relay:latest digest={before_dig} content_type={before_ct} platforms={before_plats}", file=sys.stderr)
+          print(f"[BEFORE] ghcr.io/digdrp/kuku-relay:latest digest={before_dig} content_type={before_ct} platforms={before_plats}", file=sys.stderr)
           before_ver = subprocess.run(
-              ["docker", "run", "--rm", "--pull=always", "ghcr.io/kukuvm/kuku-relay:latest", "--version"],
+              ["docker", "run", "--rm", "--pull=always", "ghcr.io/digdrp/kuku-relay:latest", "--version"],
               capture_output=True,
               text=True,
           )
           print(f"[BEFORE] docker --version rc={before_ver.returncode} stdout={before_ver.stdout.strip()!r} stderr={before_ver.stderr.strip()!r}", file=sys.stderr)
 
           target_ct, target_dig, target_raw, target_plats = inspect_tag(target_tag)
-          print(f"[TARGET] ghcr.io/kukuvm/kuku-relay:{target_tag} digest={target_dig} content_type={target_ct} platforms={target_plats}", file=sys.stderr)
+          print(f"[TARGET] ghcr.io/digdrp/kuku-relay:{target_tag} digest={target_dig} content_type={target_ct} platforms={target_plats}", file=sys.stderr)
           if not target_ct or not target_raw:
               raise SystemExit(f"Target manifest {target_tag} not found on GHCR ({target_dig})")
           for req_plat in ("linux/amd64", "linux/arm64"):
@@ -555,7 +548,7 @@ jobs:
                   raise SystemExit(f"Target manifest {target_tag} missing required platform {req_plat}; found {target_plats}")
 
           put_req = urllib.request.Request(
-              "https://ghcr.io/v2/kukuvm/kuku-relay/manifests/latest",
+              "https://ghcr.io/v2/digdrp/kuku-relay/manifests/latest",
               data=target_raw,
               headers={
                   "Authorization": f"Bearer {bearer}",
@@ -567,7 +560,7 @@ jobs:
               _ = resp.read()
 
           head_req = urllib.request.Request(
-              "https://ghcr.io/v2/kukuvm/kuku-relay/manifests/latest",
+              "https://ghcr.io/v2/digdrp/kuku-relay/manifests/latest",
               headers={"Authorization": f"Bearer {bearer}", "Accept": accept},
               method="HEAD",
           )
@@ -578,20 +571,20 @@ jobs:
               raise SystemExit(f"[AFTER] Digest mismatch: latest={after_dig!r}, {target_tag}={target_dig!r}")
 
           _, _, _, after_plats = inspect_tag("latest")
-          print(f"[AFTER] ghcr.io/kukuvm/kuku-relay:latest digest={after_dig} platforms={after_plats}", file=sys.stderr)
+          print(f"[AFTER] ghcr.io/digdrp/kuku-relay:latest digest={after_dig} platforms={after_plats}", file=sys.stderr)
           print(target_tag)
           PY
           )"
-          got_ver="$(docker run --rm --pull=always ghcr.io/kukuvm/kuku-relay:latest --version | tr -d '\r' | xargs)"
+          got_ver="$(docker run --rm --pull=always ghcr.io/digdrp/kuku-relay:latest --version | tr -d '\r' | xargs)"
           expected_ver="kuku-relay ${RESOLVED_TAG#v}"
           if [ "$got_ver" != "$expected_ver" ]; then
-            echo "ERROR: ghcr.io/kukuvm/kuku-relay:latest --version returned '${got_ver}' (expected '${expected_ver}')" >&2
+            echo "ERROR: ghcr.io/digdrp/kuku-relay:latest --version returned '${got_ver}' (expected '${expected_ver}')" >&2
             exit 1
           fi
-          echo "[OK] Verified ghcr.io/kukuvm/kuku-relay:latest -> ${RESOLVED_TAG} (${got_ver})"
+          echo "[OK] Verified ghcr.io/digdrp/kuku-relay:latest -> ${RESOLVED_TAG} (${got_ver})"
       - name: Verify anonymous GHCR pull visibility
         run: |
-          code="$(curl -sS -o /dev/null -w "%{http_code}" "https://ghcr.io/token?service=ghcr.io&scope=repository:kukuvm/kuku-relay:pull" || echo "000")"
+          code="$(curl -sS -o /dev/null -w "%{http_code}" "https://ghcr.io/token?service=ghcr.io&scope=repository:digdrp/kuku-relay:pull" || echo "000")"
           if [ "$code" != "200" ]; then
-            echo "::warning::Anonymous GHCR pull token returned HTTP ${code}. Ensure package visibility is set to Public at https://github.com/orgs/kukuvm/packages/container/kuku-relay/settings"
+            echo "::warning::Anonymous GHCR pull token returned HTTP ${code}. Ensure package visibility is set to Public at https://github.com/users/DigDrp/packages/container/kuku-relay/settings"
           fi
