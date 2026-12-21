@@ -3,8 +3,8 @@ set -euo pipefail
 
 IMAGE_NAME="${KUKU_RELAY_IMAGE:-kuku-relay:latest}"
 GHCR_IMAGE="ghcr.io/kukuvm/kuku-relay:latest"
-REPO_SLUG="${KUKU_RELAY_REPO:-kukuvm/kuku-relay}"
-MIRROR_BASE="${KUKU_RELAY_MIRROR:-https://downloads.kukuvm.com/kuku-relay}"
+REPO_SLUG="${KUKU_RELAY_REPO:-DigDrp/kuku-relay}"
+MIRROR_BASE="${KUKU_RELAY_MIRROR:-}"
 MIRROR_BASE="${MIRROR_BASE%/}"
 CONTAINER_NAME="${KUKU_RELAY_CONTAINER:-kuku-relay}"
 STATE_VOLUME="${KUKU_RELAY_VOLUME:-kuku-relay-state}"
