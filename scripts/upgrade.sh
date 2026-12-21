@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Manual upgrade & layout migration utility for kuku-relay.
-# Automatically falls back to official mirror (https://downloads.kukuvm.com/kuku-relay)
+# Resolves releases from the DigDrp fork; no upstream mirror fallback is configured.
 # when GitHub API / Releases returns 404 or is unreachable, enforces 64-hex SHA-256
 # verification, migrates legacy /usr/local/bin/kuku-relay installs to /opt/kuku-relay/bin/kuku-relay
 # (+ /usr/local/bin/kuku-relay symlink & systemd ReadWritePaths), and preserves configurations.
@@ -289,7 +289,14 @@ version_gt() {
   return 1
 }
 
-SOURCE_PREF="$(printf '%s' "${KUKU_RELAY_SOURCE:-auto}" | tr '[:upper:]' '[:lower:]')"
+SOURCE_PREF="$(printf '%s' "${KUKU_RELAY_SOURCE:-github}" | tr '[:upper:]' '[:lower:]')"
+if [[ "$SOURCE_PREF" == "mirror" && -z "$MIRROR_BASE" ]]; then
+  echo "ERROR: KUKU_RELAY_SOURCE=mirror requires an administrator-supplied KUKU_RELAY_MIRROR." >&2
+  exit 1
+fi
+if [[ -z "$MIRROR_BASE" ]]; then
+  SOURCE_PREF="github"
+fi
 GH_OK=0
 GH_TAG=""
 GH_VER=""
@@ -323,7 +330,7 @@ if [[ "$SOURCE_PREF" == "mirror" ]]; then
     GH_SHA="$EXP_SHA"
     GH_LABEL="$SOURCE_LABEL"
   else
-    echo "ERROR: Failed to resolve verified release metadata (.sha256) from both ${MIRROR_BASE} and GitHub Releases." >&2
+    echo "ERROR: Failed to resolve verified release metadata (.sha256) from the configured private-fork release." >&2
     exit 1
   fi
 else
@@ -376,11 +383,11 @@ else
       EXP_SHA="$GH_SHA"
       SOURCE_LABEL="$GH_LABEL"
     elif [[ "$MIR_OK" -eq 0 ]]; then
-      echo "ERROR: Failed to resolve verified release metadata (.sha256) from both GitHub Releases and ${MIRROR_BASE}." >&2
+      echo "ERROR: Failed to resolve verified release metadata (.sha256) from the configured private-fork release." >&2
       exit 1
     fi
   elif [[ "$GH_OK" -eq 0 ]]; then
-    echo "GitHub Releases unavailable; checking official mirror (${MIRROR_BASE})..." >&2
+    echo "GitHub Releases unavailable; no private-fork release is available to install." >&2
     if ! resolve_from_mirror; then
       echo "ERROR: Failed to resolve verified release metadata (.sha256) from both GitHub Releases and ${MIRROR_BASE}." >&2
       exit 1
