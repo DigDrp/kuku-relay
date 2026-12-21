@@ -1,6 +1,9 @@
 services:
   kuku-relay:
     image: ghcr.io/digdrp/kuku-relay:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
     container_name: ${KUKU_RELAY_CONTAINER:-kuku-relay}
     restart: unless-stopped
     security_opt:
