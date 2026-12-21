@@ -826,36 +826,18 @@ if [[ "$SYSTEMD_MODE" -eq 1 ]]; then
   fi
 
   TS="$(date +%s)"
-  if [[ "$TARGET_MODE" == "self-hosted" ]]; then
-    if [[ -f "/var/lib/kuku-relay/contributed-state.json" ]]; then
-      systemctl stop kuku-relay.service 2>/dev/null || true
-      BACKUP_STATE="/var/lib/kuku-relay/contributed-state.json.bak.${TS}"
-      mv -f /var/lib/kuku-relay/contributed-state.json "$BACKUP_STATE"
-      chmod 0600 "$BACKUP_STATE"
-      chown kuku-relay:kuku-relay "$BACKUP_STATE"
-      echo "Archived stale contributed credentials locally at ${BACKUP_STATE}; Private Edition will not read them."
-    fi
-    if [[ -f "/etc/kuku-relay/relay.env" ]]; then
-      mv -f /etc/kuku-relay/relay.env "/etc/kuku-relay/relay.env.bak.${TS}"
-    fi
-  else
-    # If a fresh enrollment token was explicitly supplied, archive stale state so enrollment runs cleanly
-    if [[ -n "$REQ_ENROLL_TOKEN" && -f "/var/lib/kuku-relay/contributed-state.json" ]]; then
-      systemctl stop kuku-relay.service 2>/dev/null || true
-      BACKUP_STATE="/var/lib/kuku-relay/contributed-state.json.bak.${TS}"
-      mv -f /var/lib/kuku-relay/contributed-state.json "$BACKUP_STATE"
-      chmod 0600 "$BACKUP_STATE"
-      chown kuku-relay:kuku-relay "$BACKUP_STATE"
-      echo "Archived previous contributed state to ${BACKUP_STATE} before enrolling new token."
-    elif [[ -f "/var/lib/kuku-relay/contributed-state.json" ]]; then
-      chown kuku-relay:kuku-relay /var/lib/kuku-relay/contributed-state.json
-      chmod 0600 /var/lib/kuku-relay/contributed-state.json
-    fi
-    if [[ -f "/etc/kuku-relay/relay.env" ]]; then
-      mv -f /etc/kuku-relay/relay.env "/etc/kuku-relay/relay.env.bak.${TS}"
-    fi
+  # Archive any legacy contributed-mode credentials locally; Private Edition never reads them.
+  if [[ -f "/var/lib/kuku-relay/contributed-state.json" ]]; then
+    systemctl stop kuku-relay.service 2>/dev/null || true
+    BACKUP_STATE="/var/lib/kuku-relay/contributed-state.json.bak.${TS}"
+    mv -f "/var/lib/kuku-relay/contributed-state.json" "$BACKUP_STATE"
+    chmod 0600 "$BACKUP_STATE"
+    chown kuku-relay:kuku-relay "$BACKUP_STATE"
+    echo "Archived stale contributed credentials locally at ${BACKUP_STATE}; Private Edition will not read them."
   fi
-
+  if [[ -f "/etc/kuku-relay/relay.env" ]]; then
+    mv -f /etc/kuku-relay/relay.env "/etc/kuku-relay/relay.env.bak.${TS}"
+  fi
   write_env_file "/etc/kuku-relay/kuku-relay.env"
 
   SYSTEMD_PROTECT_HOME="yes"
@@ -915,7 +897,6 @@ EOF
     echo "ERROR: kuku-relay.service failed to pass health check on 127.0.0.1:${PORT}/healthz." >&2
     exit 1
   fi
-  if [[ "$TARGET_MODE" == "self-hosted" ]]; then
     WS_SCHEME="ws"
     if [[ -n "${TLS_CERT_DIR:-}" ]] || [[ -n "${TLS_CERT_FILE:-}${RELAY_TLS_CERT_PEM:-}" && -n "${TLS_KEY_FILE:-}${RELAY_TLS_KEY_PEM:-}" ]]; then
       WS_SCHEME="wss"
@@ -934,7 +915,6 @@ EOF
     echo "  Uninstall       : curl -fsSL https://raw.githubusercontent.com/DigDrp/kuku-relay/private-edition/scripts/uninstall.sh | sudo bash"
     echo "========================================================================"
     echo
-  fi
   exit 0
 fi
 
