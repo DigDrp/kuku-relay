@@ -78,7 +78,7 @@ Private Edition never performs background update checks or downloads. Administra
 curl -fsSL https://raw.githubusercontent.com/DigDrp/kuku-relay/private-edition/scripts/upgrade.sh | bash -s -- --check
 
 # Verify SHA-256 checksum, upgrade from GitHub Releases, and restart systemd service if active
-curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/upgrade.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/DigDrp/kuku-relay/private-edition/scripts/upgrade.sh | sudo bash
 ```
 
 For Docker deployments:
@@ -96,13 +96,13 @@ RELAY_PORT=17690 KUKU_RELAY_KEY=your-saved-key bash scripts/docker-start.sh --up
 ```bash
 # Full uninstall: stops and removes systemd service, background daemon, binaries,
 # /etc/kuku-relay, /var/lib/kuku-relay, kuku-relay system user, and Docker container/volume
-curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/uninstall.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/DigDrp/kuku-relay/private-edition/scripts/uninstall.sh | sudo bash
 
 # Keep configuration & Access Key for a future reinstall (--keep-config)
-curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/uninstall.sh | sudo bash -s -- --keep-config
+curl -fsSL https://raw.githubusercontent.com/DigDrp/kuku-relay/private-edition/scripts/uninstall.sh | sudo bash -s -- --keep-config
 
 # Preview planned cleanup without modifying anything (--dry-run); add --purge to remove local Docker images
-curl -fsSL https://raw.githubusercontent.com/kukuvm/kuku-relay/main/scripts/uninstall.sh | sudo bash -s -- --dry-run
+curl -fsSL https://raw.githubusercontent.com/DigDrp/kuku-relay/private-edition/scripts/uninstall.sh | sudo bash -s -- --dry-run
 
 # Or pass --uninstall directly to install.sh
 curl -fsSL https://raw.githubusercontent.com/DigDrp/kuku-relay/private-edition/scripts/install.sh | sudo bash -s -- --uninstall
