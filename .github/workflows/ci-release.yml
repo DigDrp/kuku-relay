@@ -27,7 +27,7 @@ jobs:
       - name: Guard against third-party public-IP discovery
         shell: bash
         run: |
-          if grep -R -nE 'api\\.ipify\\.org|ifconfig\\.me' scripts; then
+          if grep -R -nE 'api\.ipify\.org|ifconfig\.me' scripts; then
             echo "Private Edition installer must not query third-party public-IP services." >&2
             exit 1
           fi
