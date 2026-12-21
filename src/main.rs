@@ -92,8 +92,9 @@ where
         return Err("--no-auto-update and --auto-update=true cannot be used together".into());
     }
 
-    // Private Edition is fail-closed: never honor an update enable switch.
-    if cfg!(feature = "private-edition") {
+    #[cfg(feature = "private-edition")]
+    {
+        // Ignore stale updater configuration, but reject attempts to re-enable updates.
         let env_requested_enable = get_env("RELAY_AUTO_UPDATE")
             .as_deref()
             .and_then(parse_bool_token)
@@ -101,13 +102,14 @@ where
         if cli_auto == Some(true) || env_requested_enable {
             return Err("auto-update is disabled in the Private Edition build".into());
         }
-        return Ok(AutoUpdateCliPolicy {
+        Ok(AutoUpdateCliPolicy {
             local_locked_off: true,
             explicit_enable: false,
-        });
+        })
     }
-
-    let resolved = if cli_no || cli_auto == Some(false) {
+    #[cfg(not(feature = "private-edition"))]
+    {
+        let resolved = if cli_no || cli_auto == Some(false) {
         Some(false)
     } else if cli_auto == Some(true) {
         Some(true)
@@ -120,20 +122,21 @@ where
         None
     };
 
-    Ok(match resolved {
-        Some(false) => AutoUpdateCliPolicy {
-            local_locked_off: true,
-            explicit_enable: false,
-        },
-        Some(true) => AutoUpdateCliPolicy {
-            local_locked_off: false,
-            explicit_enable: true,
-        },
-        None => AutoUpdateCliPolicy {
-            local_locked_off: false,
-            explicit_enable: false,
-        },
-    })
+        Ok(match resolved {
+            Some(false) => AutoUpdateCliPolicy {
+                local_locked_off: true,
+                explicit_enable: false,
+            },
+            Some(true) => AutoUpdateCliPolicy {
+                local_locked_off: false,
+                explicit_enable: true,
+            },
+            None => AutoUpdateCliPolicy {
+                local_locked_off: false,
+                explicit_enable: false,
+            },
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -168,9 +171,10 @@ where
         return Err("--key and --enroll-token cannot be used together".into());
     }
 
-    // A Private Edition binary is permanently pinned to customer-owned self-hosted mode.
-    // Reject enrollment tokens explicitly; ignore stale contributed credentials and state files.
-    if cfg!(feature = "private-edition") {
+    #[cfg(feature = "private-edition")]
+    {
+        // A Private Edition binary is permanently pinned to customer-owned self-hosted mode.
+        // Reject enrollment tokens explicitly; ignore stale contributed credentials and state files.
         let env_enroll_token = get_env("KUKU_ENROLL_TOKEN")
             .or_else(|| get_env("KUKU_ENROLLMENT_TOKEN"))
             .filter(|value| !value.trim().is_empty());
@@ -180,17 +184,18 @@ where
                     .into(),
             );
         }
-        return Ok(StartupModePlan {
+        Ok(StartupModePlan {
             force_self_hosted: true,
             force_fresh_enroll: false,
             allow_env_contributed: false,
             enroll_token_opt: None,
             cloud_url: String::new(),
             state_file_opt: None,
-        });
+        })
     }
-
-    let env_mode = get_env("RELAY_MODE")
+    #[cfg(not(feature = "private-edition"))]
+    {
+        let env_mode = get_env("RELAY_MODE")
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
     let force_self_hosted = cli_self_hosted
@@ -231,14 +236,15 @@ where
             }
         });
 
-    Ok(StartupModePlan {
-        force_self_hosted: false,
-        force_fresh_enroll,
-        allow_env_contributed: true,
-        enroll_token_opt,
-        cloud_url,
-        state_file_opt,
-    })
+        Ok(StartupModePlan {
+            force_self_hosted: false,
+            force_fresh_enroll,
+            allow_env_contributed: true,
+            enroll_token_opt,
+            cloud_url,
+            state_file_opt,
+        })
+    }
 }
 
 #[cfg(target_os = "linux")]
