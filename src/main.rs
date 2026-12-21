@@ -401,7 +401,7 @@ fn print_contributed_startup_banner(
     println!();
     println!("========================================================================");
     println!(
-        "  KuKu Relay v{} - Community Contributed Pool Ready",
+        "  KuKu Relay v{} - Private Edition self-hosted node ready",
         relay_build_version()
     );
     println!("========================================================================");
@@ -475,10 +475,10 @@ async fn main() {
                --bind <HOST:PORT>       Explicit bind address (overrides --port)\n  \
                --key, --access-key, -k  Shared Access Key >= 8 chars (Private Self-Hosted Mode)\n  \
                --self-hosted            Force Private Self-Hosted Mode (or RELAY_MODE=self-hosted; ignores contributed state)\n  \
-               --enroll-token <TOKEN>   Single-use KuKu Cloud enrollment token (or KUKU_ENROLL_TOKEN / KUKU_ENROLLMENT_TOKEN)\n  \
-               --cloud-url <URL>        Control plane URL for --enroll-token (or KUKU_CLOUD_URL / KUKU_CLOUD_BASE_URL)\n  \
-               --state-file <PATH>      Credentials persistence path for Contributed Mode (or RELAY_STATE_FILE)\n  \
-               --auto-update[=BOOL]     Enable/disable Contributed Mode dual-signed auto-update (or RELAY_AUTO_UPDATE=true|false)\n  \
+               --enroll-token <TOKEN>   Unavailable in Private Edition\n  \
+               --cloud-url <URL>        Unavailable in Private Edition\n  \
+               --state-file <PATH>      Unavailable in Private Edition\n  \
+               --auto-update[=BOOL]     Unavailable in Private Edition\n  \
                --no-auto-update         Lock auto-update OFF locally (ignores Cloud heartbeat auto-update toggle)\n  \
                --public-ip <HOST>       Public IP or domain displayed in connection summary (or RELAY_PUBLIC_IP)\n  \
                --pubkey <HEX>           Optional 64-hex Ed25519 public key fingerprint (or KUKU_RELAY_PUBKEY)\n  \
@@ -549,7 +549,7 @@ async fn main() {
             .and_then(load_contributed_credentials)
     };
 
-    // 2-Strike Startup Self-Heal for Community Contributed Mode updates before binding listeners.
+    // 2-Strike Startup Self-Heal for Private Edition self-hosted mode updates before binding listeners.
     if let Some(ref mut contrib) = saved_contrib
         && let Ok(raw_exe) = std::env::current_exe()
     {
