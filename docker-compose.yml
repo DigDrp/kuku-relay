@@ -1,6 +1,6 @@
 services:
   kuku-relay:
-    image: ghcr.io/kukuvm/kuku-relay:latest
+    image: ghcr.io/digdrp/kuku-relay:latest
     container_name: ${KUKU_RELAY_CONTAINER:-kuku-relay}
     restart: unless-stopped
     security_opt:
@@ -14,18 +14,13 @@ services:
       RELAY_HOST: "0.0.0.0"
       RELAY_PORT: "${RELAY_PORT:-17690}"
       RELAY_PUBLIC_PORT: "${RELAY_PUBLIC_PORT:-17690}"
+      # For WAN deployments, set your public IP/domain explicitly; no third-party IP lookup is used.
       RELAY_PUBLIC_IP: "${RELAY_PUBLIC_IP:-}"
       # Mode A (default): Private Self-Hosted Mode (auto_update_enabled = false)
       # Set your own >= 8 char Access Key before running `docker compose up -d`.
       RELAY_MODE: "${RELAY_MODE:-self-hosted}"
       KUKU_RELAY_KEY: "${KUKU_RELAY_KEY:-kuku_replace_with_your_key}"
-      # Mode B: Community Contributed Mode (comment out RELAY_MODE/KUKU_RELAY_KEY above and set below):
-      # RELAY_MODE: "contributed"
-      # KUKU_ENROLL_TOKEN: "<ENROLL_TOKEN>"
-      # KUKU_CLOUD_URL: "https://control-remote.kukuvm.com"
-      # RELAY_STATE_FILE: "/data/contributed-state.json"
-      # RELAY_AUTO_UPDATE: "true"
-      #
+      RELAY_AUTO_UPDATE: "false"
       # Optional native WSS/TLS (auto-discovers fullchain.pem+privkey.pem / cert.pem+key.pem / tls.crt+tls.key
       # and hot-reloads every 30s on renewal without restarting):
       # RELAY_TLS_CERT_DIR: "/certs"
