@@ -476,15 +476,9 @@ sha256_file() {
 }
 
 detect_default_ip() {
-  if [[ "$LOCAL_ONLY" -eq 0 ]]; then
-    local pub=""
-    local v4_re='^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$'
-    pub="$(curl -fsS --max-time 2 https://api.ipify.org 2>/dev/null || curl -fsS --max-time 2 https://ifconfig.me 2>/dev/null || true)"
-    if [[ "$pub" =~ $v4_re ]]; then
-      echo "$pub"
-      return
-    fi
-  fi
+  # Private Edition never queries third-party public-IP discovery services.
+  # The advertised address is local-only unless an administrator supplies
+  # --public-ip explicitly.
   if command -v ip >/dev/null 2>&1; then
     local lan
     lan="$(ip route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}' || true)"
