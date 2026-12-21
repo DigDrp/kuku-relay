@@ -2,7 +2,7 @@
 set -euo pipefail
 
 IMAGE_NAME="${KUKU_RELAY_IMAGE:-kuku-relay:latest}"
-GHCR_IMAGE="ghcr.io/kukuvm/kuku-relay:latest"
+GHCR_IMAGE="ghcr.io/digdrp/kuku-relay:latest"
 REPO_SLUG="${KUKU_RELAY_REPO:-DigDrp/kuku-relay}"
 MIRROR_BASE="${KUKU_RELAY_MIRROR:-}"
 MIRROR_BASE="${MIRROR_BASE%/}"
@@ -112,10 +112,12 @@ if [[ "$UNINSTALL_MODE" -eq 1 ]]; then
   exit 0
 fi
 
-if [[ "$CLI_SELF_HOSTED" -eq 1 && -n "$CLI_ENROLL_TOKEN" ]]; then
-  echo "ERROR: --self-hosted and --enroll-token cannot be used together." >&2
+if [[ -n "$CLI_ENROLL_TOKEN" || -n "${KUKU_ENROLL_TOKEN:-}" || -n "${KUKU_ENROLLMENT_TOKEN:-}" ]]; then
+  echo "ERROR: Community enrollment is not supported by this Private Edition launcher." >&2
   exit 1
 fi
+CLI_SELF_HOSTED=1
+CLI_NO_AUTO_UPDATE=1
 
 reject_newlines() {
   local val="$1" label="$2"
@@ -284,29 +286,22 @@ build_image_from_verified_binary() {
   trap 'rm -rf "${ctx_dir:-}"' RETURN
 
   gh_url="https://github.com/${REPO_SLUG}/releases/latest/download/kuku-relay-${plat}"
-  mirror_url="${MIRROR_BASE}/kuku-relay-${plat}"
-  src_candidates=("$gh_url" "$mirror_url")
-
-  source_pref="$(printf '%s' "${KUKU_RELAY_SOURCE:-auto}" | tr '[:upper:]' '[:lower:]')"
-  if [[ "$source_pref" == "mirror" ]]; then
-    src_candidates=("$mirror_url" "$gh_url")
-  elif [[ "$source_pref" != "github" ]]; then
-    gh_json="$(curl -fsSL --connect-timeout 4 --max-time 8 "https://api.github.com/repos/${REPO_SLUG}/releases/latest" 2>/dev/null || true)"
-    gh_ver="$(printf '%s' "$gh_json" | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
-    if [[ -z "$gh_ver" ]]; then
-      echo "GitHub Releases API unreachable; preferring official mirror (${MIRROR_BASE}) first." >&2
+  src_candidates=("$gh_url")
+  source_pref="$(printf '%s' "${KUKU_RELAY_SOURCE:-github}" | tr '[:upper:]' '[:lower:]')"
+  if [[ "$source_pref" == "mirror" && -z "$MIRROR_BASE" ]]; then
+    echo "ERROR: KUKU_RELAY_SOURCE=mirror requires an administrator-supplied KUKU_RELAY_MIRROR." >&2
+    return 1
+  fi
+  if [[ -n "$MIRROR_BASE" ]]; then
+    mirror_url="${MIRROR_BASE}/kuku-relay-${plat}"
+    if [[ "$source_pref" == "mirror" ]]; then
       src_candidates=("$mirror_url" "$gh_url")
-    else
-      mir_json="$(curl -fsSL --connect-timeout 4 --max-time 8 "${MIRROR_BASE}/version.json" 2>/dev/null || true)"
-      mir_ver="$(printf '%s' "$mir_json" | sed -n 's/.*"version":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
-      if [[ -z "$mir_ver" ]]; then
-        mir_ver="$(printf '%s' "$mir_json" | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
-      fi
-      if [[ -n "$mir_ver" ]] && version_gt "$mir_ver" "$gh_ver"; then
-        echo "Official mirror (${mir_ver}) is newer than GitHub Releases (${gh_ver}); preferring mirror first." >&2
-        src_candidates=("$mirror_url" "$gh_url")
-      fi
+    elif [[ "$source_pref" == "auto" ]]; then
+      src_candidates+=("$mirror_url")
     fi
+  elif [[ "$source_pref" != "github" && "$source_pref" != "auto" ]]; then
+    echo "ERROR: KUKU_RELAY_SOURCE must be github, auto, or mirror." >&2
+    return 1
   fi
 
   for ((idx = 0; idx < ${#src_candidates[@]}; idx++)); do
@@ -345,7 +340,7 @@ build_image_from_verified_binary() {
   done
 
   if [[ "$downloaded" -ne 1 ]]; then
-    echo "ERROR: Failed to download and verify kuku-relay-${plat} from GitHub Releases and ${MIRROR_BASE}." >&2
+    echo "ERROR: Failed to download and verify kuku-relay-${plat} from configured private-fork release sources." >&2
     return 1
   fi
 
@@ -494,9 +489,8 @@ if [[ "$TARGET_MODE" == "contributed" ]]; then
 else
   ACCESS_KEY="${CLI_KEY:-${KUKU_RELAY_KEY:-${SELF_HOSTED_ACCESS_KEY:-$(generate_key)}}}"
   validate_access_key "$ACCESS_KEY"
-  if docker volume inspect "$STATE_VOLUME" >/dev/null 2>&1; then
-    docker run --rm -v "${STATE_VOLUME}:/data" --entrypoint rm "$IMAGE_NAME" -f /data/contributed-state.json >/dev/null 2>&1 || true
-  fi
+  # Preserve any pre-existing contributed-state volume for rollback/audit; the Private
+  # Edition daemon ignores it and never mounts it into the active container.
   DOCKER_ARGS+=(
     -e RELAY_MODE=self-hosted
     -e KUKU_RELAY_KEY="$ACCESS_KEY"
