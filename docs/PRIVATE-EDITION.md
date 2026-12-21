@@ -31,3 +31,7 @@ The relay remains a blind ciphertext forwarder. Keep the Access Key secret, use 
 ## Validation still required
 
 Run `cargo test --release --locked` and a network-capture test after building on the target host. Confirm the daemon has no outbound connections to KuKu Cloud/control-plane domains and no updater traffic. This branch does not alter or automatically replace an already-running service.
+
+## Network privacy verification
+
+The installer does not query third-party public-IP discovery services. It derives a local interface address where available; operators behind NAT must explicitly configure the advertised public address with `--public-ip` or `RELAY_PUBLIC_IP`. Private Edition CI rejects reintroduction of the known third-party discovery endpoints.
