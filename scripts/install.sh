@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# One-click installer, mode switcher & launcher for kuku-relay.
-# Supports both Private Self-Hosted Mode (--self-hosted / --key) and
-# Open-Source Community Contributed Mode (--enroll-token), with mandatory
-# SHA-256 verification and GitHub Releases -> official mirror fallback.
+# One-click installer for KuKu Relay Private Edition.
+# Always uses customer-owned self-hosted mode and fails closed without a local Access Key.
+# SHA-256 verification is required; release downloads are pinned to this fork unless the
+# administrator explicitly configures a private mirror.
 
 REPO_SLUG="${KUKU_RELAY_REPO:-DigDrp/kuku-relay}"
 MIRROR_BASE="${KUKU_RELAY_MIRROR:-}"
@@ -64,23 +64,22 @@ while [[ $# -gt 0 ]]; do
       cat <<'EOF'
 Usage: install.sh [OPTIONS]
 
-Downloads the verified release binary (GitHub Releases with automatic fallback to
-https://downloads.kukuvm.com/kuku-relay), verifies its 64-hex SHA-256 checksum,
-and starts or switches kuku-relay in Private Self-Hosted or Community Contributed mode.
+Downloads a verified release from the DigDrp fork (or builds from source), verifies its
+64-hex SHA-256 checksum, and installs kuku-relay in Private Self-Hosted Mode only.
 
 Options:
   --port, -p <PORT>          TCP/UDP listen port (default: random free port 10000-50000)
   --public-port <EXT_PORT>   External NAT mapped port shown in Server URL (defaults to --port)
   --public-ip <HOST>         Explicit public IP or domain name shown in Server URL
-  --self-hosted              Run/switch strictly into Private Self-Hosted Mode (clears contributed state)
+  --self-hosted              Accepted for compatibility; Private Self-Hosted Mode is mandatory
   --key, -k <ACCESS_KEY>     Shared Access Key >= 8 chars for Self-Hosted Mode (default: auto-generated)
-  --enroll-token <TOKEN>     Single-use enrollment token to run/switch into Community Contributed Mode
-  --cloud-url <URL>          Control plane URL for --enroll-token (default: https://control-remote.kukuvm.com)
+  --enroll-token <TOKEN>     Unsupported; this Private Edition never contacts a cloud control plane
+  --cloud-url <URL>          Unsupported in Private Edition
   --tls-cert-dir <DIR>       Optional TLS cert directory (fullchain.pem + privkey.pem, 30s auto hot-reload)
   --tls-cert <PATH>          Optional TLS fullchain PEM path (pair with --tls-key)
   --tls-key <PATH>           Optional TLS private key PEM path (pair with --tls-cert)
   --no-auto-update           Lock auto-update OFF locally (sets RELAY_AUTO_UPDATE=false & root-owned read-only bin dir)
-  --auto-update              Re-enable dual-signed auto-update in Community Contributed Mode (default in Contributed Mode)
+  --auto-update              Unsupported; upgrades are administrator-initiated
   --systemd                  Install/update hardened non-root systemd service (/etc/kuku-relay/kuku-relay.env)
   --daemon, -d               Start in background via nohup and print configuration
   --local                    Prefer local LAN IP instead of querying public IP
@@ -95,21 +94,6 @@ EOF
     *) echo "Unknown option: $1" >&2; exit 1 ;;
   esac
 done
-
-if [[ -n "$CLI_ENROLL_TOKEN" || -n "${KUKU_ENROLL_TOKEN:-}" || -n "${KUKU_ENROLLMENT_TOKEN:-}" ]]; then
-  echo "ERROR: Community enrollment is not supported by this Private Edition installer." >&2
-  exit 1
-fi
-if [[ "$CLI_AUTO_UPDATE_EXPLICIT" -eq 1 && "$CLI_NO_AUTO_UPDATE" -eq 0 ]]; then
-  echo "ERROR: Automatic updates cannot be enabled in the Private Edition installer." >&2
-  exit 1
-fi
-if [[ "$(printf '%s' "${RELAY_AUTO_UPDATE:-}" | tr '[:upper:]' '[:lower:]')" =~ ^(1|true|yes|on)$ ]]; then
-  echo "ERROR: RELAY_AUTO_UPDATE=true is not supported by the Private Edition installer." >&2
-  exit 1
-fi
-CLI_SELF_HOSTED=1
-CLI_NO_AUTO_UPDATE=1
 
 run_inline_uninstall() {
   local container_name="${KUKU_RELAY_CONTAINER:-kuku-relay}"
@@ -347,7 +331,7 @@ run_inline_uninstall() {
         fi
       fi
       if [[ "$purge_images" -eq 1 ]]; then
-        for img in "ghcr.io/kukuvm/kuku-relay:latest" "kuku-relay:latest"; do
+        for img in "ghcr.io/digdrp/kuku-relay:latest" "kuku-relay:latest"; do
           if docker image inspect "$img" >/dev/null 2>&1; then
             if [[ "$dry_run" -eq 1 ]]; then
               _rec_act "Would remove Docker image ${img}"
@@ -379,6 +363,21 @@ if [[ "$UNINSTALL_MODE" -eq 1 ]]; then
   fi
   run_inline_uninstall "${UNINSTALL_ARGS[@]}"
 fi
+
+if [[ -n "$CLI_ENROLL_TOKEN" || -n "${KUKU_ENROLL_TOKEN:-}" || -n "${KUKU_ENROLLMENT_TOKEN:-}" ]]; then
+  echo "ERROR: Community enrollment is not supported by this Private Edition installer." >&2
+  exit 1
+fi
+if [[ "$CLI_AUTO_UPDATE_EXPLICIT" -eq 1 && "$CLI_NO_AUTO_UPDATE" -eq 0 ]]; then
+  echo "ERROR: Automatic updates cannot be enabled in the Private Edition installer." >&2
+  exit 1
+fi
+if [[ "$(printf '%s' "${RELAY_AUTO_UPDATE:-}" | tr '[:upper:]' '[:lower:]')" =~ ^(1|true|yes|on)$ ]]; then
+  echo "ERROR: RELAY_AUTO_UPDATE=true is not supported by the Private Edition installer." >&2
+  exit 1
+fi
+CLI_SELF_HOSTED=1
+CLI_NO_AUTO_UPDATE=1
 
 if [[ "$CLI_SELF_HOSTED" -eq 1 && -n "$CLI_ENROLL_TOKEN" ]]; then
   echo "ERROR: --self-hosted and --enroll-token cannot be used together." >&2
