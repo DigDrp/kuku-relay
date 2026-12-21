@@ -52,11 +52,11 @@ Options:
   --public-ip <HOST>         Explicit public IP or domain name shown in Server URL
   --self-hosted              Run/switch strictly into Private Self-Hosted Mode (clears contributed state)
   --key, -k <ACCESS_KEY>     Shared Access Key >= 8 chars for Self-Hosted Mode (default: auto-generated)
-  --enroll-token <TOKEN>     Single-use enrollment token for Community Contributed Mode (-v kuku-relay-state:/data)
-  --cloud-url <URL>          Control plane URL for --enroll-token (default: https://control-remote.kukuvm.com)
+  --enroll-token <TOKEN>     Unsupported; Private Edition never enrolls with a cloud control plane
+  --cloud-url <URL>          Unsupported in Private Edition
   --tls-cert-dir <HOST_DIR>  Mount host TLS cert directory read-only to /certs with 30s auto hot-reload
   --no-auto-update           Lock auto-update OFF inside container (-e RELAY_AUTO_UPDATE=false)
-  --pull, --upgrade          Pull latest image from ghcr.io/kukuvm/kuku-relay:latest (auto-falls back to verified binary image on failure)
+  --pull, --upgrade          Pull this fork's GHCR image (fallback to this fork's SHA-256-verified release binary)
   --local                    Prefer local LAN IP instead of querying public IP
   --uninstall, --remove, --down
                              Stop and remove Docker container kuku-relay and state volume kuku-relay-state
